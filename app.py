@@ -4963,7 +4963,7 @@ class LanguageLearningWizard:
             practice_frame,
             text="Voice, speed, and English playback are controlled in the main window.",
             style="Hint.TLabel",
-        ).pack(side="left", padx=(20, 0))
+        ).pack(side="bottom", anchor="w", pady=(8, 0), before=practice_frame.winfo_children()[0])
 
         # Status bar
         self.status_var = StringVar(value="Ready")
