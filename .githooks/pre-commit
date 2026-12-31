@@ -8,7 +8,7 @@ echo "=== doc freshness ==="
 
 echo ""
 echo "=== ruff check ==="
-"$VENV/bin/ruff" check "$SCRIPT_DIR/app.py" "$SCRIPT_DIR/tests/"
+"$VENV/bin/ruff" check "$SCRIPT_DIR"
 
 echo ""
 echo "=== pytest (--cov-fail-under=50) ==="

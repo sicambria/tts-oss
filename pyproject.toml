@@ -1,23 +1,28 @@
 [tool.coverage.run]
 source = ["."]
-omit = ["tests/*", ".venv/*", "__pycache__/*"]
+omit = [
+    "tests/*",
+    ".venv/*",
+    "env/*",
+    "__pycache__/*",
+    # Command-line tools that need real models, media, or minutes of CPU time.
+    "scripts/benchmark_tts.py",
+    "scripts/check_dub_quality.py",
+    "scripts/e2e_*.py",
+    "scripts/make_dub_fixture.py",
+    "scripts/ui_snapshots.py",
+]
 
 [tool.coverage.report]
+# No class- or function-level exclusions: window code is tested on a virtual display
+# (tests/conftest.py `real_app`), so the figure covers the whole app.
 exclude_lines = [
-    "def _build_ui\\(",
-    "def _configure_styles\\(",
-    "def show_generation_modal\\(",
-    "def open_path_in_system\\(",
-    "class PiperVoiceWizard:",
-    "class DocumentToAudioWizard:",
-    "class DubbingWizard:",
-    "class LanguageLearningWizard:",
-    "class SettingsDialog:",
-    "class App:",
+    "pragma: no cover",
     'if __name__ == "__main__":',
 ]
 
 [tool.ruff]
+extend-exclude = ["env"]
 line-length = 120
 target-version = "py39"
 
@@ -27,7 +32,7 @@ ignore = ["E402", "E501"]
 
 [tool.ruff.lint.isort]
 force-single-line = true
-known-first-party = ["app"]
+known-first-party = ["app", "dubbing", "ui_icons"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["F811"]
