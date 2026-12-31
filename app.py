@@ -959,6 +959,79 @@ def audio_export_options(settings: dict, output_file: Path) -> dict[str, list[st
     return {}
 
 
+_HTML_HEADINGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
+_HTML_BLOCKS = frozenset({
+    "address", "article", "aside", "blockquote", "body", "caption", "dd", "details", "div", "dl", "dt",
+    "fieldset", "figcaption", "figure", "footer", "form", "header", "hr", "html", "li", "main", "nav",
+    "ol", "p", "pre", "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
+})
+_HTML_IGNORED = frozenset({"head", "script", "style", "template", "title"})
+_HTML_LINE_BREAK = "\u2028"
+
+
+def html_text_blocks(markup: bytes | str) -> list[tuple[int | None, str]]:
+    """Return ``(heading level or None, text)`` for each block of an HTML page.
+
+    Only block elements separate text, so inline markup such as ``H<b>e</b>llo``
+    never breaks a word apart.
+    """
+    from bs4 import BeautifulSoup
+    from bs4 import NavigableString
+    from bs4 import Tag
+
+    blocks: list[tuple[int | None, str]] = []
+    pending: list[str] = []
+
+    def flush(level: int | None = None) -> None:
+        lines = (" ".join(line.split()) for line in "".join(pending).split(_HTML_LINE_BREAK))
+        text = "\n".join(line for line in lines if line)
+        pending.clear()
+        if text:
+            blocks.append((level, text))
+
+    def walk(node: Tag, level: int | None) -> None:
+        for child in node.children:
+            if isinstance(child, Tag):
+                if child.name in _HTML_IGNORED:
+                    continue
+                if child.name == "br":
+                    pending.append(_HTML_LINE_BREAK)
+                elif child.name in _HTML_HEADINGS or child.name in _HTML_BLOCKS:
+                    flush(level)
+                    child_level = _HTML_HEADINGS.get(child.name, level)
+                    walk(child, child_level)
+                    flush(child_level)
+                else:
+                    walk(child, level)
+            elif type(child) is NavigableString:  # comments and doctypes are subclasses
+                # split() below also splits on U+2028, so drop any that is in the source.
+                pending.append(str(child).replace(_HTML_LINE_BREAK, " "))
+
+    walk(BeautifulSoup(markup, "html.parser"), None)
+    flush()
+    return blocks
+
+
+def chapters_from_blocks(
+    blocks: list[tuple[int | None, str]], max_level: int | None
+) -> list[tuple[str, str]]:
+    """Group ordered text blocks into chapters, starting one at each heading up to ``max_level``."""
+    chapters: list[tuple[str, str]] = []
+    title = ""
+    content: list[str] = []
+    for level, text in blocks:
+        if level is not None and (max_level is None or level <= max_level):
+            if content:
+                chapters.append((title, "\n\n".join(content)))
+            title = " ".join(text.split())
+            content = []
+        else:
+            content.append(text)
+    if content:
+        chapters.append((title, "\n\n".join(content)))
+    return chapters
+
+
 class DocumentExtractor:
     SUPPORTED = {
         ".docx": "DOCX",
@@ -1046,25 +1119,57 @@ class DocumentExtractor:
             import docx
         except ImportError:
             raise RuntimeError("python-docx not installed. Run: pip install python-docx")
-        doc = docx.Document(str(filepath))
-        paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
-        return "\n\n".join(paragraphs)
+        blocks = DocumentExtractor._docx_blocks(docx.Document(str(filepath)))
+        return "\n\n".join(text for _level, text in blocks)
+
+    @staticmethod
+    def _docx_blocks(container) -> list[tuple[int | None, str]]:
+        """Paragraphs and table cells of a DOCX document (or cell), in reading order."""
+        from docx.table import Table
+
+        blocks: list[tuple[int | None, str]] = []
+        for item in container.iter_inner_content():
+            if isinstance(item, Table):
+                seen = set()
+                for row in item.rows:
+                    for cell in row.cells:
+                        if cell._tc not in seen:  # merged cells are reported once per column
+                            seen.add(cell._tc)
+                            blocks.extend(DocumentExtractor._docx_blocks(cell))
+            else:
+                text = item.text.strip()
+                if text:
+                    style_name = item.style.name if item.style else ""
+                    blocks.append((DocumentExtractor._heading_level_from_style(style_name), text))
+        return blocks
 
     @staticmethod
     def _extract_odt(filepath: Path) -> str:
+        return "\n\n".join(text for _level, text in DocumentExtractor._odt_blocks(filepath))
+
+    @staticmethod
+    def _odt_blocks(filepath: Path) -> list[tuple[int | None, str]]:
+        """Headings and paragraphs of an ODT file in reading order, including lists and tables."""
         try:
             from odf import teletype
-            from odf import text as odf_text
             from odf.opendocument import load
         except ImportError:
             raise RuntimeError("odfpy not installed. Run: pip install odfpy")
-        doc = load(str(filepath))
-        paragraphs = []
-        for elem in doc.getElementsByType(odf_text.P):
-            content = teletype.extractText(elem).strip()
-            if content:
-                paragraphs.append(content)
-        return "\n\n".join(paragraphs)
+        blocks: list[tuple[int | None, str]] = []
+
+        def walk(node) -> None:
+            for child in node.childNodes:
+                tag = getattr(child, "tagName", "")
+                if tag in ("text:h", "text:p"):
+                    text = teletype.extractText(child).strip()
+                    if text:
+                        level = int(child.getAttribute("outlinelevel") or "1") if tag == "text:h" else None
+                        blocks.append((level, text))
+                elif tag != "text:tracked-changes":  # holds text the author deleted
+                    walk(child)
+
+        walk(load(str(filepath)).text)
+        return blocks
 
     @staticmethod
     def _extract_pdf(filepath: Path, from_page: int | None = None, to_page: int | None = None) -> str:
@@ -1086,21 +1191,28 @@ class DocumentExtractor:
 
     @staticmethod
     def _extract_epub(filepath: Path) -> str:
+        return "\n\n".join(text for _level, text in DocumentExtractor._epub_blocks(filepath))
+
+    @staticmethod
+    def _epub_blocks(filepath: Path) -> list[tuple[int | None, str]]:
+        """Text blocks of an EPUB in the book's own reading order (its spine)."""
         try:
+            import bs4  # noqa: F401 - checked here so the message names both packages
             import ebooklib
-            from bs4 import BeautifulSoup
             from ebooklib import epub
         except ImportError:
             raise RuntimeError("ebooklib and/or beautifulsoup4 not installed. Run: pip install ebooklib beautifulsoup4")
         book = epub.read_epub(str(filepath))
-        chapters = []
-        for item in book.get_items_of_type(ebooklib.ITEM_DOCUMENT):
-            soup = BeautifulSoup(item.get_content(), "html.parser")
-            text = soup.get_text(separator="\n")
-            text = re.sub(r"\n{3,}", "\n\n", text)
-            if text.strip():
-                chapters.append(text.strip())
-        return "\n\n".join(chapters)
+        idrefs = [entry[0] if isinstance(entry, tuple) else entry for entry in book.spine]
+        in_order = [book.get_item_with_id(idref) for idref in idrefs]
+        pages = [item for item in in_order if item is not None and item.get_type() == ebooklib.ITEM_DOCUMENT]
+        if not pages:
+            pages = list(book.get_items_of_type(ebooklib.ITEM_DOCUMENT))
+        blocks: list[tuple[int | None, str]] = []
+        for item in pages:
+            if not isinstance(item, epub.EpubNav):
+                blocks.extend(html_text_blocks(item.get_content()))
+        return blocks
 
     @staticmethod
     def _extract_mobi(filepath: Path) -> str:
@@ -1120,15 +1232,13 @@ class DocumentExtractor:
                 text = DocumentExtractor._extract_epub(extracted)
             elif extracted.suffix.lower() == ".html":
                 try:
-                    from bs4 import BeautifulSoup
+                    blocks = html_text_blocks(extracted.read_text(encoding="utf-8", errors="replace"))
                 except ImportError:
                     raise RuntimeError(
                         "beautifulsoup4 not installed for MOBI HTML extraction. "
                         "Run: pip install beautifulsoup4"
                     )
-                soup = BeautifulSoup(extracted.read_text(encoding="utf-8", errors="replace"), "html.parser")
-                text = soup.get_text(separator="\n")
-                text = re.sub(r"\n{3,}", "\n\n", text)
+                text = "\n\n".join(block for _level, block in blocks)
             else:
                 text = extracted.read_text(encoding="utf-8", errors="replace")
 
@@ -1193,98 +1303,17 @@ class DocumentExtractor:
             import docx
         except ImportError:
             raise RuntimeError("python-docx not installed. Run: pip install python-docx")
-        doc = docx.Document(str(filepath))
+        blocks = DocumentExtractor._docx_blocks(docx.Document(str(filepath)))
         max_level = DocumentExtractor._heading_level_for_setting(min_level)
-
-        chapters: list[tuple[str, str]] = []
-        current_title = ""
-        current_content: list[str] = []
-
-        for p in doc.paragraphs:
-            heading_level = DocumentExtractor._heading_level_from_style(p.style.name if p.style else "")
-            text = p.text.strip()
-            if not text:
-                continue
-
-            if heading_level is not None and (max_level is None or heading_level <= max_level):
-                if current_content:
-                    chapters.append((current_title, "\n\n".join(current_content)))
-                current_title = text
-                current_content = []
-            else:
-                current_content.append(text)
-
-        if current_content:
-            chapters.append((current_title, "\n\n".join(current_content)))
-
-        if not chapters:
-            return [("", DocumentExtractor._extract_docx(filepath))]
-
-        return chapters
+        chapters = chapters_from_blocks(blocks, max_level)
+        return chapters or [("", "\n\n".join(text for _level, text in blocks))]
 
     @staticmethod
     def _extract_odt_chapters(filepath: Path, min_level: str = "all") -> list[tuple[str, str]]:
-        try:
-            from odf import teletype
-            from odf.opendocument import load
-        except ImportError:
-            raise RuntimeError("odfpy not installed. Run: pip install odfpy")
-        doc = load(str(filepath))
+        blocks = DocumentExtractor._odt_blocks(filepath)
         max_level = DocumentExtractor._heading_level_for_setting(min_level)
-
-        chapters: list[tuple[str, str]] = []
-        current_title = ""
-        current_content: list[str] = []
-
-        body = getattr(doc, "body", None)
-        if body is None:
-            return [("", DocumentExtractor._extract_odt(filepath))]
-
-        children = getattr(body, "childNodes", [])
-        if not children:
-            return [("", DocumentExtractor._extract_odt(filepath))]
-
-        text_children: list = []
-        for body_child in children:
-            tag = getattr(body_child, "tagName", "")
-            if tag in ("text:h", "text:p"):
-                text_children = children
-                break
-            nested = getattr(body_child, "childNodes", [])
-            if nested:
-                text_children = nested
-                break
-
-        if not text_children:
-            text_children = children
-
-        has_headings = False
-
-        for child in text_children:
-            tag_name = getattr(child, "tagName", "")
-            text_content = teletype.extractText(child).strip()
-
-            if tag_name == "text:h":
-                has_headings = True
-                outline_level = int(child.getAttribute("outlinelevel") or "1")
-                if max_level is None or outline_level <= max_level:
-                    if current_content:
-                        chapters.append((current_title, "\n\n".join(current_content)))
-                    current_title = text_content
-                    current_content = []
-                    continue
-                current_content.append(text_content)
-            elif tag_name == "text:p":
-                if text_content:
-                    current_content.append(text_content)
-
-        if current_content:
-            chapters.append((current_title, "\n\n".join(current_content)))
-
-        if not has_headings:
-            return [("", DocumentExtractor._extract_odt(filepath))]
-
-        return chapters
+        chapters = chapters_from_blocks(blocks, max_level)
+        return chapters or [("", "\n\n".join(text for _level, text in blocks))]
 
     @staticmethod
     def _extract_pdf_chapters(
@@ -1303,7 +1332,7 @@ class DocumentExtractor:
             chapters = DocumentExtractor._extract_pdf_chapters_from_outline(
                 reader, from_page=from_page, to_page=to_page
             )
-            if len(chapters) >= 2:
+            if sum(1 for title, _content in chapters if title) >= 2:
                 return chapters
 
         return DocumentExtractor._extract_pdf_chapters_by_pattern(filepath, from_page=from_page, to_page=to_page)
@@ -1341,21 +1370,30 @@ class DocumentExtractor:
                         page_num = reader.get_destination_page_number(item)
                     except Exception:
                         continue
-                    outline_items.append((title, page_num))
+                    if page_num is not None and page_num >= 0:
+                        outline_items.append((title, page_num))
 
         walk_outline(reader.outline)
 
         if not outline_items:
             return []
 
+        # Pages cannot be split between entries, so entries that start on the same
+        # page become one chapter carrying both titles.
+        titles_by_page: dict[int, list[str]] = {}
+        for title, page_num in outline_items:
+            titles_by_page.setdefault(page_num, []).append(title)
+        starts = sorted(titles_by_page)
+
+        sections = [("", user_start, starts[0])]  # text before the first entry, such as a preface
+        for start_page, end_page in zip(starts, [*starts[1:], total_pages]):
+            sections.append((" / ".join(titles_by_page[start_page]), start_page, end_page))
+
         chapters: list[tuple[str, str]] = []
-        for i, (title, start_page) in enumerate(outline_items):
-            end_page = outline_items[i + 1][1] if i + 1 < len(outline_items) else len(reader.pages)
-            chapter_pages = []
-            for pg in range(start_page, min(end_page, len(reader.pages))):
-                if pg in pages_text:
-                    chapter_pages.append(pages_text[pg])
-            content = "\n\n".join(chapter_pages).strip()
+        for title, start_page, end_page in sections:
+            content = "\n\n".join(
+                pages_text[page_num] for page_num in range(start_page, end_page) if page_num in pages_text
+            ).strip()
             if content:
                 chapters.append((title, content))
 
@@ -1386,75 +1424,23 @@ class DocumentExtractor:
         split_points.sort(key=lambda x: x[0])
 
         chapters: list[tuple[str, str]] = []
+        opening = full_text[:split_points[0][0]].strip()
+        if opening:
+            chapters.append(("", opening))
         for i, (pos, title) in enumerate(split_points):
             end = split_points[i + 1][0] if i + 1 < len(split_points) else len(full_text)
             content = full_text[pos:end].strip()
             if content:
                 chapters.append((title, content))
 
-        if not chapters:
-            return [("", full_text)]
-
         return chapters
 
     @staticmethod
     def _extract_epub_chapters(filepath: Path, min_level: str = "all") -> list[tuple[str, str]]:
-        try:
-            import ebooklib
-            from bs4 import BeautifulSoup
-            from ebooklib import epub
-        except ImportError:
-            raise RuntimeError("ebooklib and/or beautifulsoup4 not installed. Run: pip install ebooklib beautifulsoup4")
-        book = epub.read_epub(str(filepath))
+        blocks = DocumentExtractor._epub_blocks(filepath)
         max_level = DocumentExtractor._heading_level_for_setting(min_level)
-
-        chapters: list[tuple[str, str]] = []
-        current_title = ""
-        current_content: list[str] = []
-        has_headings = False
-
-        def _detect_level(tag_name: str) -> int | None:
-            if tag_name and tag_name.startswith("h") and len(tag_name) == 2:
-                try:
-                    return int(tag_name[1])
-                except ValueError:
-                    return None
-            return None
-
-        for item in book.get_items_of_type(ebooklib.ITEM_DOCUMENT):
-            soup = BeautifulSoup(item.get_content(), "html.parser")
-
-            for element in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p"], recursive=False):
-                tag_name = getattr(element, "name", "")
-                text_content = element.get_text(separator="\n").strip()
-                if not text_content:
-                    continue
-
-                heading_level = _detect_level(tag_name)
-                if heading_level is not None and (max_level is None or heading_level <= max_level):
-                    has_headings = True
-                    if current_content:
-                        chapters.append((current_title, "\n\n".join(current_content)))
-                    current_title = text_content
-                    current_content = []
-                else:
-                    current_content.append(text_content)
-
-            text = soup.get_text(separator="\n")
-            text = re.sub(r"\n{3,}", "\n\n", text)
-            if text.strip():
-                for elem in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6"], recursive=True):
-                    if _detect_level(getattr(elem, "name", "")):
-                        has_headings = True
-                        break
-
-        if current_content:
-            chapters.append((current_title, "\n\n".join(current_content)))
-
-        if not has_headings or not chapters:
-            return [("", DocumentExtractor._extract_epub(filepath))]
-
-        return chapters
+        chapters = chapters_from_blocks(blocks, max_level)
+        return chapters or [("", "\n\n".join(text for _level, text in blocks))]
 
     @staticmethod
     def _extract_mobi_chapters(filepath: Path, min_level: str = "all") -> list[tuple[str, str]]:
