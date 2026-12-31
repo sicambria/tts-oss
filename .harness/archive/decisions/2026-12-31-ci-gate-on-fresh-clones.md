@@ -7,8 +7,8 @@
 
 1. Prepare both in `.github/workflows/kaizen-gate.yml` before the doctor runs. This only adds steps; no gate was removed or loosened. It replaces the earlier choice to leave that managed file unchanged, so a future `kaizen init` may ask to reconcile it.
 2. Raise `pypdf` to 7.2 or newer and `pytest` to 9.0.3 or newer. The weekly dependency scan listed known problems in the older versions, and people open documents from many sources with this app.
-3. State the Python range as 3.10 to 3.11. Pocket TTS already required 3.10, so a 3.9 setup could not finish.
-4. Leave `osv-scan` failing for `transformers` 4.46.3. Coqui TTS 0.22.0 is only known to work with that version. Hiding the finding would make the scan look better than the situation is.
+3. Require `pillow` 13.0.0 or newer and Python 3.11 exactly. Older Pillow versions have dozens of known problems, and version 13 needs Python 3.11. The README already asked for 3.11, and Pocket TTS already ruled out 3.9.
+4. Leave `osv-scan` failing for two known reasons. Pillow has one finding without a released fix, in `ImageMath`, which this app does not use. The other is `transformers` 4.46.3: Coqui TTS 0.22.0 is only known to work with that version. Hiding the finding would make the scan look better than the situation is.
 
 ## Follow-up
 

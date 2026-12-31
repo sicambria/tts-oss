@@ -28,14 +28,14 @@ VENV_PYTHON="$ROOT/.venv/bin/python"
 PIPER_VOICE_DIR="$ROOT/voices/piper"
 
 # Coqui TTS 0.22.0 and torch 2.5.1 only ship wheels for Python below 3.12,
-# and Pocket TTS needs 3.10 or newer.
+# and the current security-fixed Pillow needs 3.11.
 # The Tk GUI additionally needs an interpreter whose Tk was built with Xft, or
 # icons and accented characters render as empty boxes. uv's *standalone*
 # interpreters bundle a Tk WITHOUT Xft, so we prefer a system/pyenv Python 3.11
 # (which links the distro's Xft-enabled Tk) and only fall back to uv's
 # interpreter with a warning. uv as a package *installer* is fine either way.
-is_compatible_py() {  # $1: python binary; true for 3.10-3.11
-  "$1" -c 'import sys; raise SystemExit(0 if (3, 10) <= sys.version_info[:2] < (3, 12) else 1)' 2>/dev/null
+is_compatible_py() {  # $1: python binary; true for 3.11
+  "$1" -c 'import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 11) else 1)' 2>/dev/null
 }
 
 BASE_PYTHON=""
@@ -82,7 +82,7 @@ elif command -v uv >/dev/null 2>&1; then
   fi
   PIP_INSTALL=(uv pip install --python "$VENV_PYTHON")
 else
-  echo "A compatible Python (>=3.10,<3.12) was not found." >&2
+  echo "Python 3.11 was not found." >&2
   echo "Install Python 3.11 (with tk support) or 'uv', then rerun this script." >&2
   exit 1
 fi

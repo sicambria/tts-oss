@@ -339,26 +339,34 @@ def test_reset_keeps_a_single_settings_window(real_app, monkeypatch):
     assert real_app.app.settings_dialog is reopened
 
 
-@pytest.mark.parametrize("name", ["PiperVoiceWizard", "DocumentToAudioWizard", "LanguageLearningWizard", "SettingsDialog"])
-def test_nothing_is_cut_off_in_a_window_at_its_minimum_size(real_app, monkeypatch, name):
-    monkeypatch.setattr(app_module.PiperVoiceWizard, "load_catalog", lambda _self: None)
-    window = getattr(app_module, name)(real_app.app).window
-    window.geometry("{}x{}".format(*window.minsize()))
-    real_app.settle()
+def _cut_off(window):
     cut = []
-    pending = [window]
-    while pending:
-        widget = pending.pop()
-        pending.extend(widget.winfo_children())
-        if widget.winfo_class() in {"TLabel", "TButton", "TCheckbutton", "TCombobox"} and widget.winfo_viewable():
-            right = widget.winfo_rootx() + widget.winfo_width()
-            bottom = widget.winfo_rooty() + widget.winfo_height()
-            if (
-                widget.winfo_width() < widget.winfo_reqwidth()
-                or widget.winfo_height() < widget.winfo_reqheight()
-                or right > window.winfo_rootx() + window.winfo_width()
-                or bottom > window.winfo_rooty() + window.winfo_height()
-            ):
-                text = str(widget.cget("text")) if widget.winfo_class() != "TCombobox" else "list"
-                cut.append((widget.winfo_class(), text, widget.winfo_width(), widget.winfo_reqwidth()))
-    assert not cut
+    for widget in _widgets(window):
+        kind = widget.winfo_class()
+        if kind not in {"TLabel", "TButton", "TCheckbutton", "TCombobox"} or not widget.winfo_viewable():
+            continue
+        if (
+            widget.winfo_width() < widget.winfo_reqwidth()
+            or widget.winfo_height() < widget.winfo_reqheight()
+            or widget.winfo_rootx() + widget.winfo_width() > window.winfo_rootx() + window.winfo_width()
+            or widget.winfo_rooty() + widget.winfo_height() > window.winfo_rooty() + window.winfo_height()
+        ):
+            cut.append((kind, "" if kind == "TCombobox" else str(widget.cget("text"))))
+    return cut
+
+
+@pytest.mark.parametrize(
+    "name", ["PiperVoiceWizard", "DocumentToAudioWizard", "LanguageLearningWizard", "SettingsDialog", "DubbingWizard"]
+)
+def test_nothing_is_cut_off_in_a_window_at_its_minimum_size(real_app, monkeypatch, name):
+    from dubbing.ui_wizard import DubbingWizard
+
+    monkeypatch.setattr(app_module.PiperVoiceWizard, "load_catalog", lambda _self: None)
+    factory = DubbingWizard if name == "DubbingWizard" else getattr(app_module, name)
+    dialog = factory(real_app.app)
+    dialog.window.geometry("{}x{}".format(*dialog.window.minsize()))
+    for tab in dialog.notebook.tabs() if name == "SettingsDialog" else [None]:
+        if tab is not None:
+            dialog.notebook.select(tab)
+        real_app.settle()
+        assert not _cut_off(dialog.window), tab

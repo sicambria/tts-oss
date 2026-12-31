@@ -17,9 +17,9 @@ function Invoke-Checked {
     }
 }
 
-# Coqui TTS and torch 2.5.1 only ship wheels up to Python 3.11, and Pocket TTS needs 3.10 or newer.
+# Coqui TTS and torch 2.5.1 only ship wheels up to Python 3.11, and the security-fixed Pillow needs 3.11.
 function Test-CompatiblePython([string]$Exe) {
-    & $Exe -c "import sys; sys.exit(0 if (3, 10) <= sys.version_info[:2] < (3, 12) else 1)"
+    & $Exe -c "import sys; sys.exit(0 if sys.version_info[:2] == (3, 11) else 1)"
     return $LASTEXITCODE -eq 0
 }
 

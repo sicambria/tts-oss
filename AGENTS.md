@@ -80,7 +80,7 @@ rg <pattern>                      # search (never grep .venv manually)
 - Always commit when the task is done. Do not leave changes uncommitted in the working tree.
 - Run: `ruff check`, full `pytest`, `git diff --check`. Pre-push requires coverage ≥85%.
 - Walk the `ANTIPATTERNS.md` checklist: no `sys.path.insert` hacks, numeric `Entry` validation, config-corruption warning+backup, temp-file tracking (no fixed-delay `after` unlink), specific exceptions in workers, cache hot paths, labels match behavior, context menus on all `Entry`/`Text`, normalized (NFD+strip+lower) user-input matching, dependency health check at feature entry.
-- Keep the Python range `>=3.10,<3.12` (Pocket TTS needs 3.10; Coqui wheels stop at 3.11). `pyproject.toml`: ruff line-length 120, `E402/E501` ignored.
+- Python is 3.11 exactly: Coqui wheels stop there, and Pillow 13 (security fixes) starts there. Before adding or loosening a requirement, check its lowest allowed version against osv.dev; the CI scan reads the floor, not what is installed. `pyproject.toml`: ruff line-length 120, `E402/E501` ignored.
 - Docs: new machine dependency → `README.md`; recurring pitfall → `KNOWN_ISSUES.md`.
 
 <!-- BEGIN kaizen (managed — do not edit inside this block) -->
