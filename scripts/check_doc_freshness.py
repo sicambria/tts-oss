@@ -1,8 +1,9 @@
 """Fail-closed doc-freshness gate for AGENTS.md / CLAUDE.md.
 
 Checks that the architecture docs name every user-facing engine/service /
-wizard class and every root-level package, so the docs cannot silently rot
-the way "no module split, no test suite" did. Run from .githooks/pre-commit;
+wizard class, every root-level package and every module, and that the README
+lists every keyboard shortcut, so the docs cannot silently rot the way
+"no module split, no test suite" did. Run from .githooks/pre-commit;
 also runnable standalone: .venv/bin/python scripts/check_doc_freshness.py
 """
 from __future__ import annotations
@@ -50,6 +51,18 @@ def packages(root: Path) -> list[str]:
     )
 
 
+def modules(root: Path) -> list[str]:
+    """Return the product's modules: root-level files and those in dubbing/."""
+    names = [p.name for p in root.glob("*.py")]
+    names += [p.stem for p in (root / "dubbing").glob("*.py") if p.stem != "__init__"]
+    return sorted(names)
+
+
+def shortcuts(root: Path) -> list[str]:
+    """Return the keys listed in App._shortcut_actions(), such as ``Ctrl+N``."""
+    return re.findall(r'^\s+\("<[^>]+>", "([^"]+)", ', (root / "app.py").read_text(encoding="utf-8"), re.MULTILINE)
+
+
 def check(root: Path) -> list[str]:
     """Return a list of drift messages; empty means docs are fresh."""
     errors: list[str] = []
@@ -72,6 +85,14 @@ def check(root: Path) -> list[str]:
             errors.append(
                 f"DOC DRIFT: package {pkg} is not named in AGENTS.md — update the docs"
             )
+    for module in modules(root):
+        if f"`{module}`" not in agents:
+            errors.append(f"DOC DRIFT: module {module} is not named in AGENTS.md — update the docs")
+    readme = root / "README.md"
+    readme_text = readme.read_text(encoding="utf-8") if readme.exists() else ""
+    for keys in shortcuts(root):
+        if keys not in readme_text:
+            errors.append(f"DOC DRIFT: shortcut {keys} is not listed in README.md — update the docs")
     return errors
 
 

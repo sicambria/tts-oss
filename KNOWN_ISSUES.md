@@ -46,7 +46,21 @@ This file records issues and learnings discovered during development so they do 
 - Impact: commands such as `git status` can fail even when the project files are otherwise usable.
 - Workaround: do not assume Git metadata is present; verify before using Git-based workflows.
 
+- `/tmp` on small tmpfs systems can fill up during tests with real media.
+- Impact: random `OSError` failures in the suite.
+- Workaround: `TMPDIR=/var/tmp .venv/bin/python -m pytest`.
+
+- `setup.ps1` and `install.bat` are checked by text-based tests only; no Windows machine is part of CI.
+- Impact: a Windows-only mistake can go unnoticed.
+- Workaround: please run them once on Windows after changing them, and share what you see.
+
 ## Learnings
+
+- ttk's `clam` theme leaves `TEntry`/`TCombobox` text black unless `foreground` is set, and readonly dropdowns show it on a grey field unless `fieldbackground` is mapped for `readonly`. Setting only backgrounds makes a dark theme unreadable. (2026-12)
+- clam's `Combobox.field` omits its right edge because the arrow button normally covers it. A custom arrow needs `Entry.field` instead. (2026-12)
+- `bind_all` reaches every dialog, and class bindings run before window bindings: Ctrl+O in a `Text` first inserts a newline, and a space typed in any field also reached the playback handler. Bind on the window, plus on the editor with `"break"`. (2026-12)
+- `<<Modified>>` arrives after the code that changed the text. Clear `edit_modified(False)` when marking text as saved, or freshly loaded text counts as unsaved. (2026-12)
+- ffmpeg `-shortest` ends a dubbed video at its last subtitle. Pad the audio to the source length instead. (2026-12)
 
 - Dubbing music+speech: never default Whisper VAD on for songs. Silero VAD drops sung vocals along with the music (real case: 5/52 segments kept, whole sung body lost) and `no_speech_prob` cannot post-filter (real sung segs scored 0.75–0.94). Use VAD-off + `condition_on_previous_text=False` + `hallucination_silence_threshold≈2s`; vocal separation (opt-in) is the proper music-content path.
 - NLLB needs FLORES codes on both sides. Passing short codes (`hu`) to `forced_bos_token_id` silently yields a wrong token (300 vs 256071 for `hun_Latn`) and gibberish output — map via a `nllb_code()` helper and set `tok.src_lang` too.

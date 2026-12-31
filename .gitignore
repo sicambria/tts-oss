@@ -128,6 +128,8 @@ __marimo__/
 input/*
 .prepush-logs/
 .harness/state/
+# Written by session hooks on each machine; lasting notes belong in memory.md.
+.harness/memory/episodic/*.md
 .worktrees/
 
 # kaizen overlays are committed (scoped exceptions to the rules above):
