@@ -174,6 +174,7 @@ def test_settings_dialog_collect_apply_and_reset():
     with (
         patch("app.ask_yes_no", return_value=True),
         patch("app.save_app_settings"),
+        patch("app.apply_theme"),
         patch("app.SettingsDialog") as reopened,
     ):
         dialog._on_reset()

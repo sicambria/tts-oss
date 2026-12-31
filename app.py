@@ -34,7 +34,6 @@ warnings.filterwarnings(
 from tkinter import END
 from tkinter import BooleanVar
 from tkinter import DoubleVar
-from tkinter import IntVar
 from tkinter import Menu
 from tkinter import PhotoImage
 from tkinter import StringVar
@@ -4334,21 +4333,22 @@ class LanguageLearningWizard:
         # State variables
         self.preset_var = StringVar(value=self.settings.get("preset", "A2"))
         self.lang_var = StringVar(value=language_display_name(normalize_learning_language(self.settings.get("language"))))
-        self.level_var = IntVar(value=self.settings.get("level", 1))
-        self.count_var = IntVar(value=self.settings.get("count", 15))
-        self.max_length_var = IntVar(value=self.settings.get("max_length", 80))
-        self.plural_chance_var = DoubleVar(value=self.settings.get("plural_chance", 0.3))
+        # Editable numbers are plain text while typing and checked in _collect_settings.
+        self.level_var = StringVar(value=str(self.settings.get("level", 1)))
+        self.count_var = StringVar(value=str(self.settings.get("count", 15)))
+        self.max_length_var = StringVar(value=str(self.settings.get("max_length", 80)))
+        self.plural_percent_var = StringVar(value=self._percent_text(self.settings.get("plural_chance", 0.3)))
         self.seed_var = StringVar(value=str(self.settings.get("seed") or ""))
         self.top_n_var = StringVar(value=str(self.settings.get("top_n") or ""))
         self.base_word_var = StringVar(value=self.settings.get("base_word") or "")
-        self.base_word_count_var = IntVar(value=self.settings.get("base_word_count", 10))
+        self.base_word_count_var = StringVar(value=str(self.settings.get("base_word_count", 10)))
         self.base_template_var = StringVar(value=self.settings.get("base_template") or "")
         self.vary_role_var = StringVar(value=self.settings.get("vary_role") or "")
         self.vary_words_var = StringVar(value=self.settings.get("vary_words") or "")
 
         # Practice pacing remains specific to generated pairs. Voice settings
         # live in the main window so there is one source of truth.
-        self.pair_pause_var = IntVar(value=self.settings.get("pair_pause_ms", 2000))
+        self.pair_pause_var = StringVar(value=str(self.settings.get("pair_pause_ms", 2000)))
         self.repeat_target_sentence_var = BooleanVar(
             value=self.settings.get("repeat_target_sentence", False)
         )
@@ -4358,19 +4358,30 @@ class LanguageLearningWizard:
         self.stop_event = threading.Event()
         self.session_state = SessionState.IDLE
         self._job_id = 0
+        self._applying_preset = False
 
         self._build_ui()
+        self.window.protocol("WM_DELETE_WINDOW", self._on_close)
+        _bind_escape(self.window, self._on_close)
         if not self.availability.available:
-            self.window.protocol("WM_DELETE_WINDOW", self._on_close)
             return
         self._validate_language()
-        self._apply_preset()
+        # Saved values win over the preset they started from.
+        self._on_preset_value_edited()
 
         # Traces
         self.preset_var.trace_add("write", self._on_preset_changed)
         self.lang_var.trace_add("write", self._on_language_changed)
+        for var in (self.level_var, self.count_var, self.max_length_var, self.plural_percent_var):
+            var.trace_add("write", self._on_preset_value_edited)
 
-        self.window.protocol("WM_DELETE_WINDOW", self._on_close)
+    @staticmethod
+    def _percent_text(chance: object) -> str:
+        """Show a stored 0-1 chance as a whole percentage."""
+        try:
+            return str(round(min(1.0, max(0.0, float(chance))) * 100))
+        except (TypeError, ValueError):
+            return "30"
 
     def _check_language_practice_available(self) -> None:
         """Compatibility wrapper for callers that used the old eager check."""
@@ -4413,7 +4424,7 @@ class LanguageLearningWizard:
         # Header with preset and language
         header = ttk.Frame(main)
         header.grid(row=0, column=0, sticky="ew", pady=(0, 12))
-        header.columnconfigure(2, weight=1)
+        header.columnconfigure(4, weight=1)
 
         ttk.Label(header, text="Preset").grid(row=0, column=0, sticky="w", padx=(0, 6))
         self.preset_box = ttk.Combobox(
@@ -4435,7 +4446,7 @@ class LanguageLearningWizard:
         )
         self.lang_box.grid(row=0, column=3, sticky="w", padx=(0, 18))
 
-        ttk.Button(header, text="Save as Defaults", command=self._save_preset).grid(row=0, column=4, sticky="e")
+        ttk.Button(header, text="Save as defaults", command=self._save_preset).grid(row=0, column=5, sticky="e")
 
         # Keep the primary actions visible even when the generator settings
         # need more vertical space.
@@ -4453,7 +4464,7 @@ class LanguageLearningWizard:
         settings_panels.columnconfigure(0, weight=1)
 
         # Generator Settings
-        gen_frame = ttk.LabelFrame(settings_panels, text="Generator Settings", padding=10)
+        gen_frame = ttk.LabelFrame(settings_panels, text="Generator settings", padding=10)
         gen_frame.grid(row=0, column=0, sticky="nsew")
         gen_frame.columnconfigure(1, weight=1)
 
@@ -4471,8 +4482,8 @@ class LanguageLearningWizard:
         make_validated_entry(gen_frame, self.max_length_var, validator="int", width=8).grid(row=row, column=1, sticky="w", pady=4)
         row += 1
 
-        ttk.Label(gen_frame, text="Plural %").grid(row=row, column=0, sticky="w", pady=4)
-        make_validated_entry(gen_frame, self.plural_chance_var, validator="float", width=8).grid(row=row, column=1, sticky="w", pady=4)
+        ttk.Label(gen_frame, text="Plural sentences (%)").grid(row=row, column=0, sticky="w", pady=4)
+        make_validated_entry(gen_frame, self.plural_percent_var, validator="int", width=8).grid(row=row, column=1, sticky="w", pady=4)
         row += 1
 
         ttk.Label(gen_frame, text="Seed (optional)").grid(row=row, column=0, sticky="w", pady=4)
@@ -4553,15 +4564,34 @@ class LanguageLearningWizard:
         if self.preset_var.get() != "Custom":
             self._apply_preset()
 
+    def _preset_values(self, preset: str) -> list[tuple[StringVar, str]]:
+        """Each control a preset fills in, with the text it should show."""
+        p = CEFR_PRESETS[preset]
+        return [
+            (self.level_var, str(p["level"])),
+            (self.count_var, str(p["count"])),
+            (self.max_length_var, str(p["max_length"])),
+            (self.plural_percent_var, self._percent_text(p["plural_chance"])),
+        ]
+
     def _apply_preset(self) -> None:
         preset = self.preset_var.get()
         if preset in CEFR_PRESETS:
-            p = CEFR_PRESETS[preset]
-            self.level_var.set(p["level"])
-            self.count_var.set(p["count"])
-            self.max_length_var.set(p["max_length"])
-            self.plural_chance_var.set(p["plural_chance"])
-            self.settings.update(p)
+            self._applying_preset = True
+            try:
+                for var, text in self._preset_values(preset):
+                    var.set(text)
+            finally:
+                self._applying_preset = False
+            self.settings.update(CEFR_PRESETS[preset])
+
+    def _on_preset_value_edited(self, *_args) -> None:
+        """Switch to Custom once the values no longer match the named preset."""
+        preset = self.preset_var.get()
+        if self._applying_preset or preset not in CEFR_PRESETS:
+            return
+        if any(var.get().strip() != text for var, text in self._preset_values(preset)):
+            self.preset_var.set("Custom")
 
     def _on_language_changed(self, *_args) -> None:
         self._validate_language()
@@ -4571,29 +4601,51 @@ class LanguageLearningWizard:
             self.base_template_var.set("")
 
     def _save_preset(self) -> None:
-        """Save current settings as a custom preset."""
-        self.settings = self._collect_settings()
+        """Save the current values as the defaults for next time."""
+        try:
+            self.settings = self._collect_settings()
+        except ValueError as exc:
+            show_error(self.window, "Please check the settings", str(exc))
+            return
         self.app.settings["language_learning"] = self.settings
         save_app_settings(self.app.settings)
-        self.status_var.set("Preset saved")
+        self.status_var.set("Saved. These settings will be here next time.")
         self.window.after(2000, lambda: self.status_var.set("Ready"))
 
+    @staticmethod
+    def _whole_number(var, label: str, minimum: int, maximum: int | None = None) -> int:
+        """Read a number field, explaining in plain words what is expected."""
+        limits = f"{minimum} or more" if maximum is None else f"from {minimum} to {maximum}"
+        try:
+            value = int(str(var.get()).strip())
+        except ValueError:
+            value = None
+        if value is None or value < minimum or (maximum is not None and value > maximum):
+            raise ValueError(f"\u201c{label}\u201d needs a whole number, {limits}.")
+        return value
+
     def _collect_settings(self) -> dict:
+        """The current values, or a ValueError with a message meant for the user."""
+        seed_text = self.seed_var.get().strip()
+        try:
+            seed = int(seed_text) if seed_text else None
+        except ValueError:
+            raise ValueError("\u201cSeed\u201d needs a whole number, or can be left empty.") from None
         return {
             "preset": self.preset_var.get(),
             "language": normalize_learning_language(self.lang_var.get()),
-            "level": self.level_var.get(),
-            "count": self.count_var.get(),
-            "max_length": self.max_length_var.get(),
-            "plural_chance": self.plural_chance_var.get(),
-            "seed": int(self.seed_var.get()) if self.seed_var.get().strip() else None,
-            "top_n": int(self.top_n_var.get()) if self.top_n_var.get().strip() else None,
+            "level": self._whole_number(self.level_var, "Level", 0, 3),
+            "count": self._whole_number(self.count_var, "Count", 1),
+            "max_length": self._whole_number(self.max_length_var, "Max words", 1),
+            "plural_chance": self._whole_number(self.plural_percent_var, "Plural sentences (%)", 0, 100) / 100,
+            "seed": seed,
+            "top_n": self._whole_number(self.top_n_var, "Top N words", 1) if self.top_n_var.get().strip() else None,
             "base_word": self.base_word_var.get().strip() or None,
-            "base_word_count": self.base_word_count_var.get(),
+            "base_word_count": self._whole_number(self.base_word_count_var, "Min count", 1),
             "base_template": self.base_template_var.get().strip() or None,
             "vary_role": self.vary_role_var.get().strip() or None,
             "vary_words": self.vary_words_var.get().strip() or None,
-            "pair_pause_ms": self.pair_pause_var.get(),
+            "pair_pause_ms": self._whole_number(self.pair_pause_var, "Pause between pairs (ms)", 0),
             "repeat_target_sentence": self.repeat_target_sentence_var.get(),
         }
 
@@ -4609,42 +4661,34 @@ class LanguageLearningWizard:
             return
         if not self.availability.available or not self._validate_language():
             return
-        options = self._generation_options()
+        try:
+            options = self._generation_options()
+        except ValueError as exc:
+            show_error(self.window, "Please check the settings", str(exc))
+            return
         self.stop_event.clear()
         self._job_id += 1
         job_id = self._job_id
         self._set_session_state(SessionState.GENERATING)
 
-        def worker():
+        def worker() -> None:
             try:
                 pairs = self._generate_pairs(options)
+            except Exception as exc:  # the companion library raises its own types; always report back
                 if not self.stop_event.is_set():
-                    self.window.after(0, lambda: self._handoff_pairs(pairs, job_id, speak))
-            except Exception as exc:
-                if not self.stop_event.is_set():
-                    self.window.after(0, lambda e=exc: self._on_generate_error(e))
-            finally:
-                if self.stop_event.is_set():
-                    self.window.after(0, lambda: self._set_session_state(SessionState.IDLE, "Stopped."))
+                    _call_in_window(self.window, lambda e=exc: self._on_generate_error(e))
+                return
+            if not self.stop_event.is_set():
+                _call_in_window(self.window, lambda: self._handoff_pairs(pairs, job_id, speak))
 
         self.worker = threading.Thread(target=worker, daemon=True)
         self.worker.start()
 
     def _generation_options(self) -> dict[str, object]:
-        return {
-            "language": normalize_learning_language(self.lang_var.get()),
-            "level": self.level_var.get(),
-            "count": self.count_var.get(),
-            "max_length": self.max_length_var.get(),
-            "plural_chance": self.plural_chance_var.get(),
-            "seed": int(self.seed_var.get()) if self.seed_var.get().strip() else None,
-            "top_n": int(self.top_n_var.get()) if self.top_n_var.get().strip() else None,
-            "base_word": self.base_word_var.get().strip(),
-            "base_word_count": self.base_word_count_var.get(),
-            "base_template": self.base_template_var.get().strip(),
-            "vary_role": self.vary_role_var.get().strip(),
-            "vary_words": self.vary_words_var.get().strip(),
-        }
+        options = self._collect_settings()
+        for name in ("base_word", "base_template", "vary_role", "vary_words"):
+            options[name] = options[name] or ""
+        return options
 
     def _generate_pairs(self, options: dict[str, object]) -> list[tuple[str, str]]:
         """Call language-practice library to generate sentence pairs."""
@@ -4717,14 +4761,30 @@ class LanguageLearningWizard:
     def _handoff_pairs(self, pairs: list[tuple[str, str]], job_id: int | None, speak: bool) -> None:
         if job_id is not None and job_id != self._job_id:
             return
+        if not pairs:
+            self._set_session_state(
+                SessionState.IDLE, "No sentences matched these settings. A higher word limit or level may help."
+            )
+            return
+        try:
+            settings = self._collect_settings()
+        except ValueError as exc:  # a field was edited while the sentences were being made
+            self._set_session_state(SessionState.IDLE, "Ready")
+            show_error(self.window, "Please check the settings", str(exc))
+            return
+        if self.app.get_text_content().strip() and not self.app._check_dirty_and_confirm():
+            self._set_session_state(
+                SessionState.IDLE, "Your text was kept. Generate again whenever you are ready to replace it."
+            )
+            return
         self.app.activate_language_practice(
             pairs,
-            normalize_learning_language(self.lang_var.get()),
-            max(0, self.pair_pause_var.get()),
+            settings["language"],
+            settings["pair_pause_ms"],
             repeat_target_sentence=self.repeat_target_sentence_var.get(),
             speak=speak,
         )
-        self.app.settings["language_learning"] = self._collect_settings()
+        self.app.settings["language_learning"] = settings
         save_app_settings(self.app.settings)
         self.window.destroy()
 
@@ -4741,42 +4801,47 @@ class LanguageLearningWizard:
         self.speak_button.configure(state="disabled" if active else "normal")
 
     def _on_close(self) -> None:
-        # Save settings
+        self.stop_event.set()
         if self.availability.available:
-            self.app.settings["language_learning"] = self._collect_settings()
-        save_app_settings(self.app.settings)
-        if self.worker and self.worker.is_alive():
-            self.stop_event.set()
-            self.worker.join(timeout=1)
+            try:
+                self.app.settings["language_learning"] = self._collect_settings()
+            except ValueError:
+                # An unfinished number must never trap someone in the window;
+                # the previously saved settings simply stay as they were.
+                self.app.enqueue_log("Language Learning closed; an incomplete number was not saved.")
+            else:
+                save_app_settings(self.app.settings)
         self.window.destroy()
 
     def _rebuild_styles(self) -> None:
         """Refresh wizard styles after theme change."""
-        if hasattr(self, "output_text"):
-            self.output_text.configure(
-                bg=TEXT_BG,
-                fg=THEMES[CURRENT_THEME]["label_fg"],
-                insertbackground=ACCENT,
-                highlightbackground=TEXT_BORDER,
-                highlightcolor=ACCENT,
-            )
         self.window.update_idletasks()
 
 
 class SettingsDialog:
+    FONT_SIZE_MIN = 9
+    FONT_SIZE_MAX = 24
+
     def __init__(self, app: "App") -> None:
         self.app = app
         self.window = Toplevel(app.root)
         self.window.title("Settings")
-        self.window.geometry("640x520")
+        self.window.geometry("680x540")
+        self.window.minsize(600, 460)
         self.window.transient(app.root)
         self.window.grab_set()
 
         self.settings = app.settings.copy()
 
+        # A ttk frame fills the window so the theme's background shows everywhere.
+        body = ttk.Frame(self.window, padding=12)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
+
         # Notebook with tabs
-        self.notebook = ttk.Notebook(self.window)
-        self.notebook.pack(fill="both", expand=True, padx=12, pady=12)
+        self.notebook = ttk.Notebook(body)
+        self.notebook.grid(row=0, column=0, sticky="nsew", pady=(0, 12))
 
         self._build_general_tab()
         self._build_audio_tab()
@@ -4784,12 +4849,25 @@ class SettingsDialog:
         self._build_advanced_tab()
 
         # Button bar
-        btn_frame = ttk.Frame(self.window)
-        btn_frame.pack(fill="x", padx=12, pady=(0, 12))
-        ttk.Button(btn_frame, text="OK", command=self._on_ok).pack(side="right")
+        btn_frame = ttk.Frame(body)
+        btn_frame.grid(row=1, column=0, sticky="ew")
+        ttk.Button(btn_frame, text="OK", style="Accent.TButton", command=self._on_ok).pack(side="right")
         ttk.Button(btn_frame, text="Cancel", command=self._on_cancel).pack(side="right", padx=(0, 8))
         ttk.Button(btn_frame, text="Apply", command=self._on_apply).pack(side="right", padx=(0, 8))
-        ttk.Button(btn_frame, text="Reset to Defaults", command=self._on_reset).pack(side="left")
+        ttk.Button(btn_frame, text="Reset to defaults", command=self._on_reset).pack(side="left")
+
+        _bind_escape(self.window, self._on_cancel)
+        self.window.bind("<Return>", self._on_enter)
+        self.window.bind("<KP_Enter>", self._on_enter)
+        self.window.focus_set()
+
+    def _on_enter(self, event) -> str:
+        """Enter confirms, but on a focused button it presses that button."""
+        if event.widget.winfo_class() == "TButton":
+            event.widget.invoke()
+        else:
+            self._on_ok()
+        return "break"
 
     def _build_general_tab(self) -> None:
         frame = ttk.Frame(self.notebook, padding=12)
@@ -4797,12 +4875,12 @@ class SettingsDialog:
         frame.columnconfigure(1, weight=1)
 
         row = 0
-        ttk.Label(frame, text="Default Engine").grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Label(frame, text="Default engine").grid(row=row, column=0, sticky="w", pady=6)
         self.general_engine_var = StringVar(value=self.settings.get("general", {}).get("default_engine", ENGINE_AUTO))
         ttk.Combobox(frame, textvariable=self.general_engine_var, values=[ENGINE_AUTO, ENGINE_PIPER, ENGINE_XTTS, ENGINE_POCKET], state="readonly", width=20).grid(row=row, column=1, sticky="w", pady=6)
 
         row += 1
-        ttk.Label(frame, text="Default Language").grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Label(frame, text="Default language").grid(row=row, column=0, sticky="w", pady=6)
         default_language = normalize_general_language(
             self.settings.get("general", {}).get("default_language")
         )
@@ -4810,7 +4888,7 @@ class SettingsDialog:
         ttk.Combobox(frame, textvariable=self.general_lang_var, values=[language_display_name(c) for c in available_languages(self.app.piper_voice_options)], state="readonly", width=20).grid(row=row, column=1, sticky="w", pady=6)
 
         row += 1
-        ttk.Label(frame, text="Default Output Folder").grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Label(frame, text="Default output folder").grid(row=row, column=0, sticky="w", pady=6)
         self.general_output_var = StringVar(value=self.settings.get("paths", {}).get("output_folder", str(get_default_music_folder())))
         out_frame = ttk.Frame(frame)
         out_frame.grid(row=row, column=1, sticky="ew", pady=6)
@@ -4820,7 +4898,7 @@ class SettingsDialog:
 
         row += 1
         self.general_autosave_var = BooleanVar(value=self.settings.get("general", {}).get("auto_save_output_folder", True))
-        ttk.Checkbutton(frame, text="Auto-save output folder", variable=self.general_autosave_var).grid(row=row, column=0, columnspan=2, sticky="w", pady=6)
+        ttk.Checkbutton(frame, text="Remember the last output folder", variable=self.general_autosave_var).grid(row=row, column=0, columnspan=2, sticky="w", pady=6)
 
         row += 1
         self.general_confirm_exit_var = BooleanVar(value=self.settings.get("general", {}).get("confirm_on_exit", True))
@@ -4837,17 +4915,17 @@ class SettingsDialog:
         frame.columnconfigure(1, weight=1)
 
         row = 0
-        ttk.Label(frame, text="Default Output Format").grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Label(frame, text="Default output format").grid(row=row, column=0, sticky="w", pady=6)
         self.audio_format_var = StringVar(value=self.settings.get("audio", {}).get("default_format", "MP3"))
         ttk.Combobox(frame, textvariable=self.audio_format_var, values=list(SUPPORTED_OUTPUT_FORMATS.values()), state="readonly", width=20).grid(row=row, column=1, sticky="w", pady=6)
 
         row += 1
-        ttk.Label(frame, text="MP3 Quality").grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Label(frame, text="MP3 quality").grid(row=row, column=0, sticky="w", pady=6)
         self.audio_mp3_var = StringVar(value=self.settings.get("audio", {}).get("mp3_quality", "64 kbps"))
         ttk.Combobox(frame, textvariable=self.audio_mp3_var, values=list(MP3_QUALITY_PRESETS.keys()), state="readonly", width=30).grid(row=row, column=1, sticky="w", pady=6)
 
         row += 1
-        ttk.Label(frame, text="OGG Quality").grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Label(frame, text="OGG quality").grid(row=row, column=0, sticky="w", pady=6)
         self.audio_ogg_var = StringVar(value=self.settings.get("audio", {}).get("ogg_quality", "High (q5)"))
         ttk.Combobox(frame, textvariable=self.audio_ogg_var, values=list(OGG_QUALITY_PRESETS.keys()), state="readonly", width=30).grid(row=row, column=1, sticky="w", pady=6)
 
@@ -4862,9 +4940,12 @@ class SettingsDialog:
         ttk.Combobox(frame, textvariable=self.appearance_theme_var, values=["light", "dark", "high_contrast"], state="readonly", width=20).grid(row=row, column=1, sticky="w", pady=6)
 
         row += 1
-        ttk.Label(frame, text="Font Size").grid(row=row, column=0, sticky="w", pady=6)
-        self.appearance_font_var = IntVar(value=self.settings.get("ui", {}).get("font_size", 11))
-        ttk.Spinbox(frame, from_=9, to=14, textvariable=self.appearance_font_var, width=8).grid(row=row, column=1, sticky="w", pady=6)
+        ttk.Label(frame, text="Font size").grid(row=row, column=0, sticky="w", pady=6)
+        self.appearance_font_var = StringVar(value=str(self.settings.get("ui", {}).get("font_size", 11)))
+        self.appearance_font_box = ttk.Spinbox(
+            frame, from_=self.FONT_SIZE_MIN, to=self.FONT_SIZE_MAX, textvariable=self.appearance_font_var, width=8
+        )
+        self.appearance_font_box.grid(row=row, column=1, sticky="w", pady=6)
 
         row += 1
         self.appearance_compact_var = BooleanVar(value=self.settings.get("ui", {}).get("toolbar_compact", False))
@@ -4880,40 +4961,54 @@ class SettingsDialog:
         frame.columnconfigure(1, weight=1)
 
         row = 0
-        ttk.Label(frame, text="XTTS License Accepted").grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Label(frame, text="XTTS license").grid(row=row, column=0, sticky="w", pady=6)
         self.advanced_xtts_var = BooleanVar(value=self.settings.get("general", {}).get("xtts_license_accepted", False))
         ttk.Checkbutton(frame, text="I accept the Coqui CPML license for XTTS v2", variable=self.advanced_xtts_var).grid(row=row, column=1, sticky="w", pady=6)
 
         row += 1
-        ttk.Label(frame, text="Piper Voice Directory").grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Label(frame, text="Piper voice folder").grid(row=row, column=0, sticky="w", pady=6)
         self.advanced_piper_dir_var = StringVar(value=self.settings.get("paths", {}).get("piper_voice_dir", "voices/piper"))
         dir_frame = ttk.Frame(frame)
         dir_frame.grid(row=row, column=1, sticky="ew", pady=6)
+        dir_frame.columnconfigure(0, weight=1)
         ttk.Entry(dir_frame, textvariable=self.advanced_piper_dir_var).grid(row=0, column=0, sticky="ew")
         ttk.Button(dir_frame, text="Browse…", command=lambda: self._pick_dir(self.advanced_piper_dir_var)).grid(row=0, column=1, padx=(6, 0))
 
         row += 1
-        ttk.Label(frame, text="Pocket Voice Directory").grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Label(frame, text="Pocket voice folder").grid(row=row, column=0, sticky="w", pady=6)
         self.advanced_pocket_dir_var = StringVar(value=self.settings.get("paths", {}).get("pocket_voice_dir", "voices/pocket"))
         dir_frame2 = ttk.Frame(frame)
         dir_frame2.grid(row=row, column=1, sticky="ew", pady=6)
+        dir_frame2.columnconfigure(0, weight=1)
         ttk.Entry(dir_frame2, textvariable=self.advanced_pocket_dir_var).grid(row=0, column=0, sticky="ew")
         ttk.Button(dir_frame2, text="Browse…", command=lambda: self._pick_dir(self.advanced_pocket_dir_var)).grid(row=0, column=1, padx=(6, 0))
 
         row += 1
-        ttk.Button(frame, text="Reset All Settings to Defaults", command=self._on_reset).grid(row=row, column=0, columnspan=2, pady=(12, 0))
+        ttk.Button(frame, text="Reset all settings to defaults", command=self._on_reset).grid(row=row, column=0, columnspan=2, pady=(12, 0))
 
     def _pick_dir(self, var: StringVar) -> None:
         folder = ask_directory_top(self.window, title="Choose Directory", initialdir=var.get())
         if folder:
             var.set(folder)
 
+    def _font_size(self) -> int:
+        try:
+            size = int(str(self.appearance_font_var.get()).strip())
+        except ValueError:
+            size = 0
+        if not self.FONT_SIZE_MIN <= size <= self.FONT_SIZE_MAX:
+            raise ValueError(
+                f"Font size needs a whole number from {self.FONT_SIZE_MIN} to {self.FONT_SIZE_MAX}. "
+                "Your other changes are still here, ready to save."
+            )
+        return size
+
     def _collect_settings(self) -> dict:
+        """The chosen values, or a ValueError with a message meant for the user."""
         return {
             "general": {
                 "default_engine": self.general_engine_var.get(),
                 "default_language": language_code_from_display(self.general_lang_var.get()),
-                "output_folder": self.general_output_var.get(),
                 "auto_save_output_folder": self.general_autosave_var.get(),
                 "confirm_on_exit": self.general_confirm_exit_var.get(),
                 "xtts_license_accepted": self.advanced_xtts_var.get(),
@@ -4925,7 +5020,7 @@ class SettingsDialog:
             },
             "ui": {
                 "theme": self.appearance_theme_var.get(),
-                "font_size": self.appearance_font_var.get(),
+                "font_size": self._font_size(),
                 "toolbar_compact": self.appearance_compact_var.get(),
                 "sidebar_collapsed": self.appearance_sidebar_var.get(),
             },
@@ -4936,42 +5031,65 @@ class SettingsDialog:
             },
         }
 
-    def _apply_settings(self, settings: dict) -> None:
-        self.app.settings.update(settings)
+    def _apply_settings(self, settings: dict, *, replace: bool = False) -> None:
+        """Save ``settings`` and hand them to the running app.
+
+        Sections are merged, so keys this dialog does not show are preserved.
+        With ``replace`` everything else goes back to its default as well.
+        """
+        previous = json.loads(json.dumps(self.app.settings))
+        if replace:
+            self.app.settings.clear()
+        for section, values in settings.items():
+            current = self.app.settings.get(section)
+            if isinstance(values, dict) and isinstance(current, dict):
+                current.update(values)
+            else:
+                self.app.settings[section] = values
         save_app_settings(self.app.settings)
-        # Apply theme immediately if changed
-        theme_name = settings.get("ui", {}).get("theme", "light")
-        resolved = resolve_theme(theme_name)
-        apply_theme(resolved, self.app.root)
+        apply_theme(resolve_theme(settings.get("ui", {}).get("theme", "light")), self.app.root)
         self.app._rebuild_styles()
-        # Refresh voice directories if changed
-        piper_dir = settings.get("paths", {}).get("piper_voice_dir")
-        pocket_dir = settings.get("paths", {}).get("pocket_voice_dir")
-        if piper_dir is not None:
-            self.app.piper_voice_options = discover_local_piper_voices()
-            self.app.reload_piper_voices()
-        if pocket_dir is not None and hasattr(self.app, "pocket_voice"):
-            self.app.pocket_voice.set(pocket_default_voice("hu"))
-        # Refresh wizard dialogs if open
         for wizard_attr in ("voice_wizard", "doc_wizard", "lang_learning_wizard"):
             wizard = getattr(self.app, wizard_attr, None)
             if wizard and wizard.window.winfo_exists():
                 wizard._rebuild_styles()
+        # Fonts, folders and toolbar belong to the main window, which applies them itself.
+        if hasattr(self.app, "on_settings_applied"):
+            self.app.on_settings_applied(previous)
 
     def _on_ok(self) -> None:
-        self._apply_settings(self._collect_settings())
-        self.window.destroy()
+        if self._on_apply():
+            self.window.destroy()
 
     def _on_cancel(self) -> None:
         self.window.destroy()
 
-    def _on_apply(self) -> None:
-        self._apply_settings(self._collect_settings())
+    def _on_apply(self) -> bool:
+        """Save the choices; returns False (keeping the dialog open) if one needs attention."""
+        try:
+            settings = self._collect_settings()
+        except ValueError as exc:
+            show_error(self.window, "Please check the font size", str(exc))
+            self.notebook.select(self.appearance_font_box.master)
+            self.appearance_font_box.focus_set()
+            return False
+        return self._save_and_apply(settings)
+
+    def _save_and_apply(self, settings: dict, *, replace: bool = False) -> bool:
+        try:
+            self._apply_settings(settings, replace=replace)
+        except OSError as exc:
+            show_error(
+                self.window, "Settings could not be saved",
+                f"{exc}\n\nPlease check that the app folder is writable, then try again.",
+            )
+            return False
+        return True
 
     def _on_reset(self) -> None:
         if ask_yes_no(self.window, "Reset Settings", "Reset all settings to defaults? This cannot be undone."):
-            self.app.settings = {}
-            save_app_settings(self.app.settings)
+            if not self._save_and_apply(normalize_app_settings({}), replace=True):
+                return
             # Reopen with defaults
             self.window.destroy()
             SettingsDialog(self.app)
