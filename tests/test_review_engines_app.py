@@ -463,6 +463,20 @@ def test_pausing_while_the_next_chunk_is_prepared_holds_until_resumed(window, mi
     assert len(mixer.started) == 3
 
 
+def test_a_paused_reading_ends_when_a_voice_preview_takes_over(window, mixer):
+    app = window.app
+    app.start_read_aloud()
+    window.run_until(lambda: len(mixer.started) == 1)
+    window.service.gate.clear()
+    window.run_until(lambda: not app.player._active)
+    app.pause_playback()
+    played = len(mixer.started)
+    app.player.stop(quiet=True)  # what the voice previews call before they play
+    window.service.gate.set()
+    _finish_reading(window)
+    assert len(mixer.started) == played
+
+
 def test_text_without_words_is_skipped_and_reading_continues(window, mixer):
     window.write("... ... ... ... ... ... Then some words.")
     window.app.start_read_aloud()
@@ -775,7 +789,8 @@ def test_stop_reports_only_when_something_was_playing(mixer, clip):
     player = AudioPlayer(messages.append)
     player.stop()
     assert messages == []
-    player.begin_session("job")
+    reading = threading.Event()
+    player.begin_session(reading)
     player.pause()
     player.resume()
     player.play(clip)
@@ -785,4 +800,5 @@ def test_stop_reports_only_when_something_was_playing(mixer, clip):
     assert not mixer.held
     player.stop()
     assert messages[-1] == "Playback stopped."
+    assert reading.is_set()
     assert not player.is_active() and not player.is_paused()
