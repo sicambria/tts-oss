@@ -38,7 +38,6 @@ warnings.filterwarnings(
 from tkinter import END
 from tkinter import BooleanVar
 from tkinter import DoubleVar
-from tkinter import IntVar
 from tkinter import Menu
 from tkinter import PhotoImage
 from tkinter import StringVar
@@ -332,6 +331,13 @@ def set_button_icon(button, kind: str, *, on_accent: bool = False) -> None:
     button._themed_icon = (kind, on_accent)
     button._themed_icon_images = (normal, disabled)  # ttk keeps no reference of its own
     button.configure(image=(normal, "disabled", disabled))
+
+
+def icon_button(master, kind: str, **options) -> ttk.Button:
+    """A button with a themed icon beside its text; accent buttons get the on-accent colour."""
+    button = ttk.Button(master, compound="left", **options)
+    set_button_icon(button, kind, on_accent=options.get("style") == "Accent.TButton")
+    return button
 
 
 def add_tooltip(widget, text: str) -> None:
@@ -3073,9 +3079,28 @@ class AudioPlayer:
         return self._paused
 
 
+def _call_in_window(window, callback: Callable[[], None]) -> None:
+    """Run ``callback`` on the UI thread, unless ``window`` has been closed by then."""
+
+    def run_if_open() -> None:
+        if window.winfo_exists():
+            callback()
+
+    window.after(0, run_if_open)
+
+
+def _bind_escape(window, close: Callable[[], None]) -> None:
+    """Let Escape close ``window`` without also reaching the app-wide shortcuts."""
+
+    def on_escape(_event=None) -> str:
+        close()
+        return "break"
+
+    window.bind("<Escape>", on_escape)
+
+
 class PiperVoiceWizard:
     def __init__(self, app: "App") -> None:
-        self.app = app
         self.app = app
         self.window = Toplevel(app.root)
         self.window.transient(app.root)
@@ -3089,8 +3114,8 @@ class PiperVoiceWizard:
         self.status = StringVar(value="Loading Piper voice catalog...")
 
         self.catalog: dict[str, dict] = {}
+        self.catalog_error = ""
         self.filtered_codes: list[str] = []
-        self.downloading = False
         self.previewing = False
         self.preview_stop_event = threading.Event()
         self.progress_text = StringVar(value="")
@@ -3101,9 +3126,43 @@ class PiperVoiceWizard:
         self.search.trace_add("write", self.apply_filters)
         self.quality.trace_add("write", self.apply_filters)
         self.installed_only.trace_add("write", self.apply_filters)
-        threading.Thread(target=self.load_catalog, daemon=True).start()
+        self.window.protocol("WM_DELETE_WINDOW", self._on_close)
+        _bind_escape(self.window, self._on_close)
+        self.refresh_catalog()
+        if self.downloading:
+            self._follow_running_download()
 
-    def _build_ui(self) -> None:  # pragma: no cover
+    @property
+    def downloading(self) -> bool:
+        """Whether a voice download is running; kept on the app so it outlives this window."""
+        return getattr(self.app, "voice_download_active", False)
+
+    @downloading.setter
+    def downloading(self, active: bool) -> None:
+        self.app.voice_download_active = active
+
+    def _on_close(self) -> None:
+        if self.previewing:
+            self._stop_preview()
+        self.window.destroy()
+
+    def _follow_running_download(self) -> None:
+        """Reflect a download that was started before this window was reopened."""
+        self.download_button.configure(state="disabled")
+        self.status.set("A voice is still downloading. You can start another one when it is done.")
+
+        def check() -> None:
+            if not self.window.winfo_exists():
+                return
+            if self.downloading:
+                self.window.after(300, check)
+                return
+            self.download_button.configure(state="normal")
+            self.apply_filters()
+
+        self.window.after(300, check)
+
+    def _build_ui(self) -> None:
         frame = ttk.Frame(self.window, padding=12)
         frame.pack(fill="both", expand=True)
         frame.columnconfigure(0, weight=1)
@@ -3143,15 +3202,15 @@ class PiperVoiceWizard:
 
         actions = ttk.Frame(frame)
         actions.grid(row=2, column=0, sticky="ew", pady=(12, 0))
-        ttk.Button(actions, text="↻ Refresh Catalog", command=self.refresh_catalog).pack(side="left")
-        self.delete_button = ttk.Button(actions, text="🗑 Delete Installed", command=self.delete_selected)
+        ttk.Button(actions, text="Refresh", command=self.refresh_catalog).pack(side="left")
+        self.delete_button = ttk.Button(actions, text="Delete", command=self.delete_selected)
         self.delete_button.pack(side="left", padx=(8, 0))
-        self.play_sample_button = ttk.Button(actions, text="▶ Play Sample", command=self.play_sample)
+        self.play_sample_button = ttk.Button(actions, text="Play sample", command=self.play_sample)
         self.play_sample_button.pack(side="left", padx=(8, 0))
-        ttk.Button(actions, text="🔗 Open Sample Page", command=self.open_sample_page).pack(side="left", padx=(8, 0))
-        self.download_button = ttk.Button(actions, text="↓ Download Selected", style="Accent.TButton", command=self.download_selected)
+        ttk.Button(actions, text="Open sample page", command=self.open_sample_page).pack(side="left", padx=(8, 0))
+        self.download_button = ttk.Button(actions, text="Download", style="Accent.TButton", command=self.download_selected)
         self.download_button.pack(side="right")
-        ttk.Button(actions, text="★ Set As Default", command=self.set_selected_default).pack(side="right", padx=(0, 8))
+        ttk.Button(actions, text="Set as default", command=self.set_selected_default).pack(side="right", padx=(0, 8))
 
         ttk.Label(frame, textvariable=self.status).grid(row=3, column=0, sticky="w", pady=(10, 0))
 
@@ -3164,22 +3223,32 @@ class PiperVoiceWizard:
         self.progress_row.grid_remove()
 
     def refresh_catalog(self) -> None:
-        if self.downloading:
-            return
         self.status.set("Refreshing Piper voice catalog...")
         threading.Thread(target=self.load_catalog, daemon=True).start()
 
     def load_catalog(self) -> None:
+        from http.client import HTTPException
+
         try:
             with urlopen(PIPER_VOICES_JSON_URL, timeout=15) as response:
                 catalog = json.load(response)
-        except Exception as exc:
-            error_message = f"Failed to load Piper catalog: {exc}"
-            self.window.after(0, lambda message=error_message: self.status.set(message))
+        except (OSError, ValueError, HTTPException) as exc:
+            _call_in_window(self.window, lambda error=str(exc): self._on_catalog_failed(error))
             return
+        _call_in_window(self.window, lambda: self._on_catalog_loaded(catalog))
 
+    def _on_catalog_loaded(self, catalog: dict[str, dict]) -> None:
         self.catalog = catalog
-        self.window.after(0, self.apply_filters)
+        self.catalog_error = ""
+        self.apply_filters()
+
+    def _on_catalog_failed(self, error: str) -> None:
+        self.app.enqueue_log(f"Could not load the Piper voice catalog: {error}")
+        self.catalog_error = (
+            "The online catalog could not be reached. Voices you already have are still listed; "
+            "choose Refresh to try again."
+        )
+        self.apply_filters()
 
     def installed_codes(self) -> set[str]:
         return {
@@ -3197,15 +3266,17 @@ class PiperVoiceWizard:
             self.tree.delete(item)
 
         self.filtered_codes = []
-        for voice_code in sorted(self.catalog):
-            info = self.catalog[voice_code]
+        # Installed voices are always listed, so they can be managed offline too.
+        for voice_code in sorted(installed_codes.union(self.catalog)):
+            info = self.catalog.get(voice_code)
             label = label_for_piper_voice(voice_code, info)
+            voice_quality = info.get("quality", "") if info is not None else voice_code.rsplit("-", 1)[-1]
             haystack = f"{label} {voice_code}".lower()
             is_installed = voice_code in installed_codes
 
             if search_text and search_text not in haystack:
                 continue
-            if quality != "all" and info.get("quality") != quality:
+            if quality != "all" and voice_quality != quality:
                 continue
             if self.installed_only.get() and not is_installed:
                 continue
@@ -3215,10 +3286,11 @@ class PiperVoiceWizard:
                 "",
                 "end",
                 iid=voice_code,
-                values=(label, voice_code, info.get("quality", ""), "Yes" if is_installed else "No"),
+                values=(label, voice_code, voice_quality, "Yes" if is_installed else "No"),
             )
 
-        self.status.set(f"{len(self.filtered_codes)} voice(s) shown.")
+        shown = f"{len(self.filtered_codes)} voice(s) shown."
+        self.status.set(f"{shown} {self.catalog_error}".strip())
 
     def selected_voice_code(self) -> str | None:
         selection = self.tree.selection()
@@ -3237,23 +3309,31 @@ class PiperVoiceWizard:
         self.status.set(f"Downloading {voice_code}...")
         threading.Thread(target=self._download_voice_worker, args=(voice_code,), daemon=True).start()
 
+    def _voice_ready(self, voice_code: str, message: str) -> None:
+        if self.window.winfo_exists():
+            self.app.reload_piper_voices(preferred_code=voice_code)
+            self.apply_filters()
+            self.status.set(message)
+        else:
+            # The window was closed meanwhile: offer the voice, but leave the
+            # language and voice chosen in the main window alone.
+            self.app.reload_piper_voices()
+
     def _download_voice_worker(self, voice_code: str) -> None:
+        from http.client import HTTPException
+
         try:
             PIPER_VOICE_DIR.mkdir(parents=True, exist_ok=True)
             info = self.catalog.get(voice_code, {})
             files = piper_download_files(info, PIPER_VOICE_DIR)
 
             if not files:
-                def on_already_installed() -> None:
-                    self.app.reload_piper_voices(preferred_code=voice_code)
-                    self.apply_filters()
-                    self.status.set(f"{voice_code} is already installed.")
-                self.window.after(0, on_already_installed)
+                self.window.after(0, lambda: self._voice_ready(voice_code, f"{voice_code} is already installed."))
                 return
 
             total_bytes = sum(file.size_bytes for file in files)
             completed_bytes = 0
-            self.window.after(0, self._show_download_progress)
+            _call_in_window(self.window, self._show_download_progress)
 
             def on_progress(done: int, _total: int) -> None:
                 self._schedule_progress_update(completed_bytes + done, total_bytes)
@@ -3264,25 +3344,24 @@ class PiperVoiceWizard:
                 )
                 stream_download(piper_download_url(file.rel_path), file.local_path, on_progress)
                 completed_bytes += file.size_bytes
-            self.window.after(0, lambda: self._apply_download_progress(total_bytes, total_bytes))
-        except Exception as exc:
-            error_message = f"Download failed: {exc}"
-            self.window.after(0, lambda message=error_message: self.status.set(message))
+            _call_in_window(self.window, lambda: self._apply_download_progress(total_bytes, total_bytes))
+        except (OSError, ValueError, RuntimeError, HTTPException) as exc:
+            error_message = f"{voice_code} could not be downloaded: {exc}. Choose Download to try again."
+            self.app.enqueue_log(error_message)
+            _call_in_window(self.window, lambda: self.status.set(error_message))
         else:
-            def on_done() -> None:
-                self.app.reload_piper_voices(preferred_code=voice_code)
-                self.apply_filters()
-                self.status.set(f"Downloaded {voice_code}.")
-            self.window.after(0, on_done)
+            self.window.after(0, lambda: self._voice_ready(voice_code, f"Downloaded {voice_code}."))
         finally:
-            def on_finish() -> None:
-                self.downloading = False
-                self.download_button.configure(state="normal")
-                self._hide_download_progress()
-            self.window.after(0, on_finish)
+            self.window.after(0, self._on_download_finished)
+
+    def _on_download_finished(self) -> None:
+        self.downloading = False
+        if self.window.winfo_exists():
+            self.download_button.configure(state="normal")
+            self._hide_download_progress()
 
     def _schedule_download_status(self, message: str) -> None:
-        self.window.after(0, lambda message=message: self.status.set(message))
+        _call_in_window(self.window, lambda: self.status.set(message))
 
     def _show_download_progress(self) -> None:
         self.download_progress["value"] = 0
@@ -3302,7 +3381,7 @@ class PiperVoiceWizard:
             return
         self._progress_update_queued = True
         self._last_progress_update = now
-        self.window.after(0, lambda: self._apply_download_progress(done, total))
+        _call_in_window(self.window, lambda: self._apply_download_progress(done, total))
 
     def _apply_download_progress(self, done: int, total: int) -> None:
         self._progress_update_queued = False
@@ -3366,7 +3445,7 @@ class PiperVoiceWizard:
             return
         self.previewing = True
         self.preview_stop_event = threading.Event()
-        self.play_sample_button.configure(text="■ Stop Preview")
+        self.play_sample_button.configure(text="Stop sample")
         self.status.set(f"Preparing sample for {voice_code}...")
         threading.Thread(
             target=self._preview_worker,
@@ -3400,18 +3479,18 @@ class PiperVoiceWizard:
             self.app.player.play_blocking(preview_path, stop_event)
         except Exception as exc:
             error_message = str(exc)
-            self.window.after(0, lambda message=error_message: self.status.set(f"Preview failed: {message}"))
+            _call_in_window(self.window, lambda: self.status.set(f"The sample could not be played: {error_message}"))
         finally:
             if preview_path is not None:
                 try:
                     preview_path.unlink(missing_ok=True)
                 except OSError:
                     pass
-            self.window.after(0, self._preview_finished)
+            _call_in_window(self.window, self._preview_finished)
 
     def _preview_finished(self) -> None:
         self.previewing = False
-        self.play_sample_button.configure(text="▶ Play Sample")
+        self.play_sample_button.configure(text="Play sample")
 
     def open_sample_page(self) -> None:
         voice_code = self.selected_voice_code()
@@ -3441,9 +3520,6 @@ class PiperVoiceWizard:
     def _rebuild_styles(self) -> None:
         """Refresh wizard styles after theme change."""
         self.tree.configure(style="Treeview")
-        self.status_label = getattr(self, 'status_label', None)
-        if self.status_label:
-            self.status_label.configure(style="TLabel")
         self.window.update_idletasks()
 
 
@@ -3451,14 +3527,15 @@ class DocumentToAudioWizard:
     MP3_PRESETS = MP3_QUALITY_PRESETS
     OGG_PRESETS = OGG_QUALITY_PRESETS
     MAX_MERGE_CHUNKS = MAX_MERGE_CHUNKS
+    STOPPED_MESSAGE = "Stopped."
+    NO_TEXT_MESSAGE = "no readable text found (scanned pages need text recognition first)"
 
     def __init__(self, app: "App") -> None:
         self.app = app
         self.window = Toplevel(app.root)
         self.window.transient(app.root)
         self.window.title("Document to Audio Converter")
-        self.window.geometry("1040x900")
-        self.window.minsize(940, 780)
+        self.window.geometry("1040x840")
 
         self.documents: list[Path] = []
         self.doc_status: dict[Path, str] = {}
@@ -3468,15 +3545,21 @@ class DocumentToAudioWizard:
         self._total_chunks: int = 0
 
         self.worker: threading.Thread | None = None
+        self._processing = False
+        self._failed_documents: dict[Path, str] = {}
         self.pause_event = threading.Event()
         self.pause_event.set()
         self.stop_event = threading.Event()
 
-        self.output_format = StringVar(value="MP3")
-        default_quality = str(DEFAULT_AUDIO_SETTINGS["mp3_quality"])
-        self.quality_preset = StringVar(value=default_quality)
+        settings = getattr(app, "settings", {})
+        saved_format = str(settings.get("audio", {}).get("default_format", "MP3"))
+        self.output_format = StringVar(
+            value=saved_format if saved_format in SUPPORTED_OUTPUT_FORMATS.values() else "MP3"
+        )
+        self.quality_preset = StringVar(value=self._saved_quality(self.output_format.get()))
         self.merge_files = BooleanVar(value=False)
-        self.output_folder = StringVar(value=str(get_default_music_folder().resolve()))
+        saved_folder = str(settings.get("paths", {}).get("output_folder") or get_default_music_folder())
+        self.output_folder = StringVar(value=str(Path(saved_folder).expanduser().resolve()))
         self.split_chapters = BooleanVar(value=False)
         self.repeat_sentences = BooleanVar(value=False)
         self.chapter_level = StringVar(value="all")
@@ -3486,7 +3569,7 @@ class DocumentToAudioWizard:
         self.from_page = StringVar(value="")
         self.to_page = StringVar(value="")
         self.page_range_error = StringVar(value="")
-        document_settings = getattr(app, "settings", {}).get("document_conversion", {})
+        document_settings = settings.get("document_conversion", {})
         self.skip_page_range_conversion_warning = BooleanVar(
             value=bool(document_settings.get("skip_page_range_conversion_warning", False))
         )
@@ -3506,24 +3589,11 @@ class DocumentToAudioWizard:
         self.overall_text = StringVar(value="Idle")
         self.file_text = StringVar(value="")
         self.pause_button_text = StringVar(value="Pause")
-        self.action_icons = {
-            name: make_playback_icon(self.window, kind)
-            for name, kind in {
-                "start": "start",
-                "pause": "pause",
-                "stop": "stop",
-                "close": "close",
-                "add": "add",
-                "remove": "remove",
-                "clear": "clear",
-                "browse": "browse",
-                "preview": "preview",
-                "folder": "folder",
-            }.items()
-        }
 
         self._build_ui()
         self._on_split_chapters_toggled()
+        self._on_format_changed()
+        self._on_wizard_speed_changed()
         self.output_format.trace_add("write", self._on_format_changed)
         self.from_page.trace_add("write", self._on_page_range_changed)
         self.to_page.trace_add("write", self._on_page_range_changed)
@@ -3531,10 +3601,21 @@ class DocumentToAudioWizard:
         self.wizard_engine.trace_add("write", self._on_wizard_engine_changed)
         self.wizard_speaker_wav.trace_add("write", self._on_wizard_engine_changed)
         self._on_wizard_engine_changed()
+        self._set_buttons_state(processing=False)
         self._on_page_range_changed()
         self.window.protocol("WM_DELETE_WINDOW", self._on_close)
+        _bind_escape(self.window, self._on_close)
 
-    def _build_ui(self) -> None:  # pragma: no cover
+    def _saved_quality(self, output_format: str) -> str:
+        """The quality chosen in Settings for this format, or its default."""
+        audio = getattr(self.app, "settings", {}).get("audio", {})
+        if output_format == "WAV":
+            return "Lossless (no quality setting)"
+        key, presets = ("ogg_quality", self.OGG_PRESETS) if output_format == "OGG" else ("mp3_quality", self.MP3_PRESETS)
+        saved = str(audio.get(key, ""))
+        return saved if saved in presets else str(DEFAULT_AUDIO_SETTINGS[key])
+
+    def _build_ui(self) -> None:
         frame = ttk.Frame(self.window, padding=12)
         frame.pack(fill="both", expand=True)
 
@@ -3542,26 +3623,25 @@ class DocumentToAudioWizard:
         header.pack(fill="x", pady=(0, 8))
         header.columnconfigure(0, weight=1)
 
-        ttk.Label(header, text="Document to Audio Converter", font=(FONT_BODY, 14, "bold")).grid(
+        ttk.Label(header, text="Documents to audio", style="Header.TLabel").grid(
             row=0, column=0, sticky="w"
         )
 
         header_actions = ttk.Frame(header)
         header_actions.grid(row=0, column=1, sticky="e")
         self.start_button = ttk.Button(
-            header_actions, text="Start", image=self.action_icons["start"], compound="left",
-            style="Accent.TButton", command=self._start_processing
+            header_actions, text="Start", style="Accent.TButton", command=self._start_processing
         )
         self.start_button.pack(side="left")
-        self.pause_button = ttk.Button(
-            header_actions, textvariable=self.pause_button_text, image=self.action_icons["pause"],
-            compound="left", command=self._toggle_pause
+        self.pause_button = icon_button(
+            header_actions, "pause", textvariable=self.pause_button_text, command=self._toggle_pause
         )
         self.pause_button.pack(side="left", padx=(8, 0))
-        ttk.Button(header_actions, text="Stop", image=self.action_icons["stop"], compound="left", command=self._stop_processing).pack(
-            side="left", padx=(8, 0)
+        self.stop_button = icon_button(
+            header_actions, "stop", text="Stop", command=self._stop_processing
         )
-        ttk.Button(header_actions, text="Close", image=self.action_icons["close"], compound="left", command=self._on_close).pack(
+        self.stop_button.pack(side="left", padx=(8, 0))
+        icon_button(header_actions, "close", text="Close", command=self._on_close).pack(
             side="left", padx=(8, 0)
         )
 
@@ -3574,15 +3654,16 @@ class DocumentToAudioWizard:
         docs_frame = ttk.LabelFrame(frame, text="Documents", padding=10)
         docs_frame.pack(fill="both", expand=True)
         docs_frame.columnconfigure(0, weight=1)
+        docs_frame.rowconfigure(1, weight=1)
 
         doc_actions = ttk.Frame(docs_frame)
         doc_actions.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
-        ttk.Button(doc_actions, text="Add Documents", image=self.action_icons["add"], compound="left", command=self._add_documents).pack(side="left")
-        ttk.Button(doc_actions, text="Remove Selected", image=self.action_icons["remove"], compound="left", command=self._remove_selected).pack(side="left", padx=(8, 0))
-        ttk.Button(doc_actions, text="Clear All", image=self.action_icons["clear"], compound="left", command=self._clear_all).pack(side="right")
+        icon_button(doc_actions, "add", text="Add documents", command=self._add_documents).pack(side="left")
+        icon_button(doc_actions, "remove", text="Remove selected", command=self._remove_selected).pack(side="left", padx=(8, 0))
+        icon_button(doc_actions, "clear", text="Clear all", command=self._clear_all).pack(side="right")
 
         columns = ("filename", "format", "size", "status")
-        self.tree = ttk.Treeview(docs_frame, columns=columns, show="headings", height=8)
+        self.tree = ttk.Treeview(docs_frame, columns=columns, show="headings", height=3)
         self.tree.heading("filename", text="Filename")
         self.tree.heading("format", text="Format")
         self.tree.heading("size", text="Size")
@@ -3597,8 +3678,8 @@ class DocumentToAudioWizard:
         scrollbar.grid(row=1, column=1, sticky="ns")
         self.tree.configure(yscrollcommand=scrollbar.set)
 
-        settings_frame = ttk.LabelFrame(bottom, text="Output Settings", padding=10)
-        settings_frame.pack(fill="x", pady=(10, 0))
+        settings_frame = ttk.LabelFrame(bottom, text="Output settings", padding=10)
+        settings_frame.pack(fill="x", pady=(8, 0))
         settings_frame.columnconfigure(1, weight=1)
         settings_frame.columnconfigure(3, weight=1)
         settings_frame.columnconfigure(5, weight=1)
@@ -3633,7 +3714,6 @@ class DocumentToAudioWizard:
             width=10,
         )
         self.format_box.grid(row=0, column=5, sticky="w", pady=4)
-        self.format_box.set("MP3")
 
         # Adaptive voice control: Piper voice list, Pocket voice list, or XTTS
         # speaker name — whichever the resolved engine uses.
@@ -3665,16 +3745,13 @@ class DocumentToAudioWizard:
         ):
             widget.grid(row=0, column=0, sticky="ew")
             widget.grid_remove()
-        self.wizard_voice_preview_button = ttk.Button(
-            wizard_voice_area,
-            image=self.action_icons["preview"],
+        self.wizard_voice_preview_button = icon_button(
+            wizard_voice_area, "preview",
             width=3,
             padding=(2, 2),
             command=self.preview_selected_voice,
         )
         self.wizard_voice_preview_button.grid(row=0, column=1, padx=(4, 0))
-        self.wizard_voice_preview_button._preview_icon = self.action_icons["preview"]
-        self.wizard_voice_preview_button._stop_icon = self.action_icons["stop"]
         self.app.voice_preview_buttons.append(self.wizard_voice_preview_button)
         add_tooltip(self.wizard_voice_preview_button, "Preview selected voice; click again to stop")
 
@@ -3693,9 +3770,8 @@ class DocumentToAudioWizard:
             settings_frame, textvariable=self.wizard_speaker_wav
         )
         self.wizard_speaker_wav_entry.grid(row=2, column=1, columnspan=4, sticky="ew", pady=4)
-        self.wizard_speaker_wav_button = ttk.Button(
-            settings_frame, text="Browse", image=self.action_icons["browse"], compound="left",
-            command=self._pick_wizard_reference_wav
+        self.wizard_speaker_wav_button = icon_button(
+            settings_frame, "browse", text="Browse", command=self._pick_wizard_reference_wav
         )
         self.wizard_speaker_wav_button.grid(row=2, column=5, sticky="e", pady=4)
 
@@ -3711,20 +3787,19 @@ class DocumentToAudioWizard:
         )
         self.wizard_speed_slider.grid(row=3, column=1, columnspan=5, sticky="ew", pady=4)
 
+        # One shared row for the reading options leaves the height to the document list.
+        split_row = ttk.Frame(settings_frame)
+        split_row.grid(row=4, column=0, columnspan=6, sticky="ew", pady=4)
         ttk.Checkbutton(
-            settings_frame,
+            split_row,
             text="Merge all documents into one audio file",
             variable=self.merge_files,
-        ).grid(row=4, column=0, columnspan=6, sticky="w", pady=(6, 4))
-
+        ).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(
-            settings_frame,
+            split_row,
             text="Repeat each sentence",
             variable=self.repeat_sentences,
-        ).grid(row=5, column=0, columnspan=6, sticky="w", pady=(2, 4))
-
-        split_row = ttk.Frame(settings_frame)
-        split_row.grid(row=6, column=0, columnspan=6, sticky="ew", pady=(6, 4))
+        ).pack(side="left", padx=(0, 16))
         self.split_chapters_check = ttk.Checkbutton(
             split_row,
             text="Split by chapter (experimental)",
@@ -3742,17 +3817,17 @@ class DocumentToAudioWizard:
         )
         self.chapter_level_box.pack(side="left")
 
-        ttk.Label(settings_frame, text="Output Folder").grid(row=7, column=0, sticky="w", pady=4)
+        ttk.Label(settings_frame, text="Output folder").grid(row=5, column=0, sticky="w", pady=4)
         ttk.Entry(settings_frame, textvariable=self.output_folder).grid(
-            row=7, column=1, columnspan=4, sticky="ew", pady=4
+            row=5, column=1, columnspan=4, sticky="ew", pady=4
         )
-        ttk.Button(settings_frame, text="Browse...", image=self.action_icons["folder"], compound="left", command=self._pick_output_folder).grid(
-            row=7, column=5, sticky="e", pady=4, padx=(8, 0)
+        icon_button(settings_frame, "folder", text="Browse", command=self._pick_output_folder).grid(
+            row=5, column=5, sticky="e", pady=4, padx=(8, 0)
         )
 
-        ttk.Label(settings_frame, text="Pages (all formats)").grid(row=8, column=0, sticky="w", pady=4)
+        ttk.Label(settings_frame, text="Pages (all formats)").grid(row=6, column=0, sticky="w", pady=4)
         page_row = ttk.Frame(settings_frame)
-        page_row.grid(row=8, column=1, columnspan=5, sticky="w", pady=4)
+        page_row.grid(row=6, column=1, columnspan=5, sticky="w", pady=4)
         ttk.Label(page_row, text="From:").pack(side="left")
         self.from_page_entry = ttk.Entry(page_row, textvariable=self.from_page, width=6)
         self.from_page_entry.pack(side="left", padx=(4, 12))
@@ -3767,7 +3842,7 @@ class DocumentToAudioWizard:
         ).pack(side="left", padx=(12, 0))
 
         progress_frame = ttk.LabelFrame(bottom, text="Progress", padding=10)
-        progress_frame.pack(fill="x", pady=(10, 0))
+        progress_frame.pack(fill="x", pady=(8, 0))
         progress_frame.columnconfigure(0, weight=1)
 
         ttk.Label(progress_frame, textvariable=self.phase_text, style="Hint.TLabel").grid(
@@ -3788,7 +3863,16 @@ class DocumentToAudioWizard:
         self.file_bar = ttk.Progressbar(progress_frame, orient="horizontal", mode="determinate", maximum=100)
         self.file_bar.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(2, 0))
 
+        # Ask the layout itself how much room it needs, so larger fonts still fit.
+        self.window.update_idletasks()
+        self.window.minsize(
+            min(max(940, frame.winfo_reqwidth()), self.window.winfo_screenwidth()),
+            min(frame.winfo_reqheight(), self.window.winfo_screenheight() - 60),
+        )
+
     def _on_wizard_speed_changed(self, *args) -> None:
+        if not hasattr(self, "wizard_speed_label"):
+            return
         speed_val = round(self.wizard_speed.get(), 1)
         self.wizard_speed_label.configure(text=f"Speed: {speed_val:.1f}x")
 
@@ -3839,8 +3923,7 @@ class DocumentToAudioWizard:
         start_button = getattr(self, "start_button", None)
         if start_button is None:
             return
-        processing = self.worker is not None and self.worker.is_alive()
-        can_start = bool(self.documents) and not self._page_field_errors() and not processing
+        can_start = bool(self.documents) and not self._page_field_errors() and not self._processing
         start_button.configure(state="normal" if can_start else "disabled")
 
     def _parse_page_range(self) -> tuple[int | None, int | None]:
@@ -3961,37 +4044,34 @@ class DocumentToAudioWizard:
                 widget.grid_remove()
 
     def _on_format_changed(self, *_args) -> None:
+        if not hasattr(self, "quality_box"):
+            return
         fmt = self.output_format.get()
-        current_quality = self.quality_preset.get()
-        if fmt == "OGG":
-            presets = list(self.OGG_PRESETS.keys())
-            if current_quality not in presets:
-                self.quality_preset.set(presets[0])
-            self.quality_box.configure(values=presets, state="readonly")
-        elif fmt == "WAV":
-            self.quality_box.configure(values=["Lossless (no quality setting)"], state="disabled")
-            self.quality_preset.set("Lossless (no quality setting)")
+        if fmt == "WAV":
+            presets = [self._saved_quality(fmt)]
         else:
-            presets = list(self.MP3_PRESETS.keys())
-            if current_quality not in presets:
-                self.quality_preset.set(presets[0])
-            self.quality_box.configure(values=presets, state="readonly")
+            presets = list(self.OGG_PRESETS if fmt == "OGG" else self.MP3_PRESETS)
+        if self.quality_preset.get() not in presets:
+            self.quality_preset.set(self._saved_quality(fmt))
+        self.quality_box.configure(values=presets, state="disabled" if fmt == "WAV" else "readonly")
 
     def _on_split_chapters_toggled(self) -> None:
         enabled = self.split_chapters.get()
         if hasattr(self, "chapter_level_box"):
             self.chapter_level_box.configure(state="readonly" if enabled else "disabled")
-        if not hasattr(self, "start_button") or not hasattr(self, "tree"):
+        # A running job works from its own snapshot; the new choice applies to the next one.
+        if self._processing or not self.extracted_texts:
             return
-        if self.extracted_texts:
-            self.extracted_texts.clear()
-            self.chunk_counts.clear()
-            self._chapter_entries.clear()
-            self._total_chunks = 0
-            for doc_path in self.documents:
-                self._update_doc_status(doc_path, "Ready — needs re-extraction")
-            self.start_button.configure(state="disabled")
-            self.app.enqueue_log("Chapter split setting changed — re-extraction required.")
+        for doc_path in self.documents:
+            self._update_doc_status(doc_path, "Ready")
+        self._reset_results()
+
+    def _reset_results(self) -> None:
+        self.extracted_texts.clear()
+        self.chunk_counts.clear()
+        self._chapter_entries.clear()
+        self._failed_documents.clear()
+        self._total_chunks = 0
 
     def _add_documents(self) -> None:
         formats = " ".join(f"*{ext}" for ext in DocumentExtractor.SUPPORTED)
@@ -4048,27 +4128,30 @@ class DocumentToAudioWizard:
         if folder:
             self.output_folder.set(folder)
 
-    def _validate_output_folder(self, folder: Path) -> bool:
-        if folder.exists():
-            if folder.is_dir():
-                return True
-            show_error(self.window, "Invalid output folder", f"'{folder}' exists and is not a directory.")
-            return False
-        # Folder doesn't exist - check if parent is writable
-        parent = folder.parent
-        if parent.exists() and parent.is_dir() and os.access(parent, os.W_OK):
-            return True
-        # Try to create parent directories
-        try:
-            parent.mkdir(parents=True, exist_ok=True)
-            return True
-        except OSError:
-            pass
-        # Offer to browse for a different folder
-        if ask_yes_no(self.window, "Output folder not writable", f"Cannot write to '{folder}'. Choose a different folder?"):
+    def _prepare_output_folder(self) -> Path | None:
+        """Create the chosen output folder, offering another choice if it cannot be used."""
+        while True:
+            raw_folder = self.output_folder.get().strip()
+            if not raw_folder:
+                show_error(self.window, "Output folder needed", "Please choose a folder for the finished audio.")
+                return None
+            folder = Path(raw_folder).expanduser()
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                usable = os.access(folder, os.W_OK)
+            except OSError:
+                usable = False
+            if usable:
+                return folder
+            if not ask_yes_no(
+                self.window,
+                "Output folder not writable",
+                f"Audio cannot be saved in '{folder}'. Would you like to choose a different folder?",
+            ):
+                return None
             self._pick_output_folder()
-            return self._validate_output_folder(Path(self.output_folder.get()))
-        return False
+            if self.output_folder.get().strip() == raw_folder:
+                return None
 
     def _pick_wizard_reference_wav(self) -> None:
         path = ask_open_file_top(
@@ -4098,14 +4181,16 @@ class DocumentToAudioWizard:
         self._update_start_button_state()
 
     def _set_buttons_state(self, processing: bool) -> None:
-        if processing:
-            self.start_button.configure(state="disabled")
-        else:
-            self._update_start_button_state()
+        self._processing = processing
+        self._update_start_button_state()
+        for name in ("pause_button", "stop_button"):
+            button = getattr(self, name, None)
+            if button is not None:
+                button.configure(state="normal" if processing else "disabled")
         self.pause_button_text.set("Pause")
 
     def _start_processing(self) -> None:
-        if self.worker and self.worker.is_alive():
+        if self._processing:
             return
         if not self.documents:
             show_info(self.window, "No documents", "Add at least one document first.")
@@ -4116,7 +4201,9 @@ class DocumentToAudioWizard:
             show_error(self.window, "Invalid page range", page_range_error)
             return
 
-        output_folder = Path(self.output_folder.get())
+        output_folder = self._prepare_output_folder()
+        if output_folder is None:
+            return
         from_page, to_page = self._parse_page_range()
         run = DocumentConversionRun(
             documents=tuple(self.documents), output_folder=output_folder, from_page=from_page, to_page=to_page,
@@ -4141,14 +4228,14 @@ class DocumentToAudioWizard:
                 "skip_page_range_conversion_warning"
             ] = self.skip_page_range_conversion_warning.get()
             save_app_settings(self.app.settings)
-        if not self._validate_output_folder(output_folder):
+        resolved_engine = select_engine(
+            run.engine, run.language, bool(run.speaker_wav.strip()), self.app.piper_voice_options
+        )
+        if resolved_engine == ENGINE_XTTS and not self.app.ensure_xtts_license_acceptance():
             return
-        output_folder.mkdir(parents=True, exist_ok=True)
 
         self.doc_status = {p: "Queued" for p in self.documents}
-        self.extracted_texts.clear()
-        self.chunk_counts.clear()
-        self._chapter_entries.clear()
+        self._reset_results()
         self._refresh_tree()
 
         self._set_buttons_state(processing=True)
@@ -4161,20 +4248,25 @@ class DocumentToAudioWizard:
     def _run_processing(self, run: DocumentConversionRun) -> None:
         try:
             self._do_extraction(run)
+            if not self.stop_event.is_set():
+                self._do_preparation(run)
             if self.stop_event.is_set():
-                return self._finish("Stopped.")
-
-            self._do_preparation(run)
-            if self.stop_event.is_set():
-                return self._finish("Stopped.")
-
-            if run.merge_files:
-                self._do_synthesis_merged(run)
+                finished = False
+            elif run.merge_files:
+                finished = self._do_synthesis_merged(run)
             else:
-                self._do_synthesis_per_file(run)
-        except Exception as exc:
+                finished = self._do_synthesis_per_file(run)
+        except Exception as exc:  # engines and parsers raise their own types; report, never hang
             self.app.enqueue_log(f"Document wizard error: {exc}")
-            self.window.after(0, lambda e=str(exc): self._finish(f"Error: {e}"))
+            self._finish(f"Error: {exc}")
+            return
+        if not finished:
+            self._finish(self.STOPPED_MESSAGE)
+
+    def _record_failure(self, doc_path: Path, reason: str) -> None:
+        self._failed_documents.setdefault(doc_path, reason)
+        self.app.enqueue_log(f"{doc_path.name} could not be converted: {reason}")
+        _call_in_window(self.window, lambda: self._update_doc_status(doc_path, f"Failed: {reason}"))
 
     def _do_extraction(self, run: DocumentConversionRun | None = None) -> None:
         if run is None:
@@ -4187,15 +4279,15 @@ class DocumentToAudioWizard:
         for i, doc_path in enumerate(docs):
             if self.stop_event.is_set():
                 return
-            self.window.after(0, lambda p=doc_path, s="Extracting...": self._update_doc_status(p, s))
-            self.window.after(
-                0,
+            _call_in_window(self.window, lambda p=doc_path, s="Extracting...": self._update_doc_status(p, s))
+            _call_in_window(
+                self.window,
                 lambda cur=i + 1, tot=total: self.phase_text.set(
                     f"Extracting text ({cur}/{tot})..."
                 ),
             )
-            self.window.after(
-                0,
+            _call_in_window(
+                self.window,
                 lambda cur=i + 1, tot=total: self._set_overall(
                     round(cur / tot * 100) if tot > 0 else 0,
                     f"Extracting ({cur}/{tot})",
@@ -4226,20 +4318,20 @@ class DocumentToAudioWizard:
                         self.extracted_texts[entry] = entry.content
                     self._chapter_entries[doc_path] = entries
 
-                    if entries:
-                        titles = [
-                            f"{e.title[:40] if e.title else f'Ch{e.index+1}'}"
-                            for e in entries
-                        ]
-                        status = f"{len(entries)} chapters: {', '.join(titles)}"
-                    else:
-                        status = "No chapters found"
-                    self.window.after(
-                        0,
+                    if not entries:
+                        self._record_failure(doc_path, self.NO_TEXT_MESSAGE)
+                        continue
+                    titles = [e.title[:40] if e.title else f"Ch{e.index + 1}" for e in entries]
+                    status = f"{len(entries)} chapters: {', '.join(titles)}"
+                    _call_in_window(
+                        self.window,
                         lambda p=doc_path, s=status: self._update_doc_status(p, s),
                     )
                 else:
                     text = DocumentExtractor.extract_text(doc_path, from_page=from_page, to_page=to_page)
+                    if not text.strip():
+                        self._record_failure(doc_path, self.NO_TEXT_MESSAGE)
+                        continue
                     entry = ChapterEntry(
                         source_path=doc_path,
                         index=0,
@@ -4250,25 +4342,22 @@ class DocumentToAudioWizard:
                     self.extracted_texts[entry] = text
                     self._chapter_entries[doc_path] = [entry]
                     word_count = len(text.split())
-                    self.window.after(
-                        0,
+                    _call_in_window(
+                        self.window,
                         lambda p=doc_path, wc=word_count: self._update_doc_status(
                             p, f"Extracted ({wc:,} words)"
                         ),
                     )
-            except Exception as exc:
-                self.window.after(
-                    0,
-                    lambda p=doc_path, e=str(exc): self._update_doc_status(p, f"Failed: {e}"),
-                )
+            except Exception as exc:  # one unreadable document must not end the batch
+                self._record_failure(doc_path, str(exc))
 
     def _do_preparation(self, run: DocumentConversionRun | None = None) -> None:
         entries = list(self.extracted_texts.keys())
         if not entries:
-            raise RuntimeError("No documents could be extracted.")
+            raise RuntimeError("No readable text was found in these documents.")
 
-        self.window.after(0, lambda: self.phase_text.set("Preparing text chunks..."))
-        self.window.after(0, lambda: self._set_overall(0, "Preparing..."))
+        _call_in_window(self.window, lambda: self.phase_text.set("Preparing text chunks..."))
+        _call_in_window(self.window, lambda: self._set_overall(0, "Preparing..."))
 
         self.chunk_counts: dict[ChapterEntry, int] = {}
         total_chunks = 0
@@ -4284,8 +4373,8 @@ class DocumentToAudioWizard:
             )
             self.chunk_counts[entry] = max(count, 1)
             total_chunks += self.chunk_counts[entry]
-            self.window.after(
-                0,
+            _call_in_window(
+                self.window,
                 lambda cur=i + 1, tot=len(entries): self._set_overall(
                     round(cur / tot * 10),
                     f"Preparing ({cur}/{tot})",
@@ -4319,7 +4408,8 @@ class DocumentToAudioWizard:
             speed=speed,
         )
 
-    def _do_synthesis_per_file(self, run: DocumentConversionRun | Path) -> None:
+    def _do_synthesis_per_file(self, run: DocumentConversionRun | Path) -> bool:
+        """Convert every document; returns False when the job was stopped early."""
         entries = list(self.extracted_texts.keys())
         if not entries:
             raise RuntimeError("No documents with valid extracted text.")
@@ -4330,66 +4420,88 @@ class DocumentToAudioWizard:
         suffix = f".{(self.output_format.get() if legacy_output_folder else run.output_format).lower()}"
         split_active = self.split_chapters.get() if legacy_output_folder else run.split_chapters
         seen_docs: set[Path] = set()
+        written: set[Path] = set()
 
         for i, entry in enumerate(entries):
             if self.stop_event.is_set():
-                return
+                return False
 
             source_path = entry.source_path
             if split_active and source_path not in seen_docs:
                 seen_docs.add(source_path)
-                all_entries = self._chapter_entries.get(source_path, [entry])
-                self.window.after(
-                    0,
+                _call_in_window(
+                    self.window,
                     lambda p=source_path: self._update_doc_status(p, "Synthesizing..."),
                 )
 
             if split_active:
                 chapter_label = f"ch {entry.index + 1}/{len(self._chapter_entries.get(source_path, [entry]))}"
-                self.window.after(
-                    0,
+                _call_in_window(
+                    self.window,
                     lambda cur=i + 1, tot=total_entries, lbl=chapter_label: self.phase_text.set(
                         f"Synthesizing {lbl} ({cur}/{tot})..."
                     ),
                 )
             else:
-                self.window.after(
-                    0,
+                _call_in_window(
+                    self.window,
                     lambda cur=i + 1, tot=total_entries: self.phase_text.set(
                         f"Synthesizing document {cur}/{tot}..."
                     ),
                 )
 
-            output_path = self._chapter_output_path(entry, legacy_output_folder or run.output_folder, suffix, split_active)
+            output_path = unique_output_path(
+                self._chapter_output_path(entry, legacy_output_folder or run.output_folder, suffix, split_active),
+                written,
+            )
+            written.add(output_path)
 
             text = self.extracted_texts[entry]
             expected = self.chunk_counts.get(entry, 1)
-            self._synthesize_text(
-                text,
-                output_path,
-                expected_chunks=expected,
-                doc_index=i,
-                total_docs=total_entries,
-                cumul_chunks_start=cumul_chunks,
-                run=None if legacy_output_folder else run,
-            )
+            try:
+                self._synthesize_text(
+                    text,
+                    output_path,
+                    expected_chunks=expected,
+                    doc_index=i,
+                    total_docs=total_entries,
+                    cumul_chunks_start=cumul_chunks,
+                    run=None if legacy_output_folder else run,
+                )
+            except (MissingDependencyError, MissingPiperVoiceError):
+                raise  # would fail the same way for every document
+            except Exception as exc:  # keep going: the other documents may be fine
+                self._record_failure(source_path, str(exc))
             cumul_chunks += expected
 
             if self.stop_event.is_set():
-                self.window.after(0, lambda p=source_path: self._update_doc_status(p, "Stopped"))
-                return
+                _call_in_window(self.window, lambda p=source_path: self._update_doc_status(p, "Stopped"))
+                return False
 
-            done_status = "Done"
-            if split_active:
-                all_entries = self._chapter_entries.get(source_path, [])
-                last_in_doc = (entry.index == all_entries[-1].index) if all_entries else True
-                if not last_in_doc:
-                    continue
-            self.window.after(0, lambda p=source_path, s=done_status: self._update_doc_status(p, s))
+            last_in_doc = i + 1 == total_entries or entries[i + 1].source_path != source_path
+            if last_in_doc and source_path not in self._failed_documents:
+                _call_in_window(self.window, lambda p=source_path: self._update_doc_status(p, "Done"))
 
-        self._finish(None)
+        self._finish_batch({entry.source_path for entry in entries})
+        return True
 
-    def _do_synthesis_merged(self, run: DocumentConversionRun | Path) -> None:
+    def _finish_batch(self, attempted: set[Path]) -> None:
+        """Report honestly how many documents became audio."""
+        failed = len(self._failed_documents)
+        converted = len(attempted - set(self._failed_documents))
+        if not failed:
+            self._finish(None)
+        elif converted:
+            self._finish(
+                None,
+                summary=f"{converted} converted, {failed} could not be converted. "
+                "The Status column explains why; the finished audio is saved.",
+            )
+        else:
+            reason = next(iter(self._failed_documents.values()))
+            self._finish(f"Error: {reason}")
+
+    def _do_synthesis_merged(self, run: DocumentConversionRun | Path) -> bool:
         entries = list(self.extracted_texts.keys())
         if not entries:
             raise RuntimeError("No documents with valid extracted text.")
@@ -4407,16 +4519,17 @@ class DocumentToAudioWizard:
 
         if total_expected > MAX_MERGE_CHUNKS:
             self.app.enqueue_log(f"Merge exceeds {MAX_MERGE_CHUNKS} chunks ({total_expected}). Falling back to per-file output.")
-            self.window.after(0, lambda: show_info(self.window, "Merge too large", f"Merge exceeds {MAX_MERGE_CHUNKS} chunks ({total_expected}). Falling back to per-file output."))
-            self._do_synthesis_per_file(run)
-            return
+            _call_in_window(self.window, lambda: show_info(self.window, "Merge too large", f"Merge exceeds {MAX_MERGE_CHUNKS} chunks ({total_expected}). Falling back to per-file output."))
+            return self._do_synthesis_per_file(run)
 
         timestamp = time.strftime("%Y%m%d_%H%M%S")
         legacy_output_folder = run if isinstance(run, Path) else None
         suffix = f".{(self.output_format.get() if legacy_output_folder else run.output_format).lower()}"
-        output_path = (legacy_output_folder or run.output_folder) / f"merged_{timestamp}{suffix}"
+        output_path = unique_output_path(
+            (legacy_output_folder or run.output_folder) / f"merged_{timestamp}{suffix}"
+        )
 
-        self.window.after(0, lambda: self.phase_text.set("Synthesizing merged output..."))
+        _call_in_window(self.window, lambda: self.phase_text.set("Synthesizing merged output..."))
 
         self._synthesize_text(
             merged_text,
@@ -4428,8 +4541,13 @@ class DocumentToAudioWizard:
             run=None if legacy_output_folder else run,
         )
 
-        if not self.stop_event.is_set():
-            self._finish(None)
+        if self.stop_event.is_set():
+            return False
+        merged_documents = {entry.source_path for entry in entries}
+        for doc_path in merged_documents:
+            _call_in_window(self.window, lambda p=doc_path: self._update_doc_status(p, "Done"))
+        self._finish_batch(merged_documents)
+        return True
 
     def _chapter_output_path(
         self,
@@ -4440,7 +4558,7 @@ class DocumentToAudioWizard:
     ) -> Path:
         if split_active and entry.title:
             safe_title = sanitize_filename(entry.title)[:50]
-            return output_folder / f"{entry.source_path.stem}__{safe_title}{suffix}"
+            return output_folder / f"{entry.source_path.stem}__{entry.index + 1:02d}_{safe_title}{suffix}"
         if split_active:
             return output_folder / f"{entry.source_path.stem}_ch{entry.index + 1:02d}{suffix}"
         return output_folder / f"{entry.source_path.stem}{suffix}"
@@ -4524,16 +4642,16 @@ class DocumentToAudioWizard:
                     if expected_chunks > 0
                     else 0
                 )
-                self.window.after(
-                    0,
+                _call_in_window(
+                    self.window,
                     lambda ov=overall_pct, msg=f"{current}/{total} chunks": self._set_overall(ov, msg),
                 )
-                self.window.after(
-                    0,
+                _call_in_window(
+                    self.window,
                     lambda fp=file_pct, msg=f"Chunk {chunk_count}/{expected_chunks}": self._set_file(fp, msg),
                 )
-                self.window.after(
-                    0,
+                _call_in_window(
+                    self.window,
                     lambda cur=doc_index + 1, tot=total_docs: self.phase_text.set(
                         f"Synthesizing document {cur}/{tot}..."
                     ),
@@ -4550,7 +4668,7 @@ class DocumentToAudioWizard:
         elif output_format == "MP3":
             preset = self.MP3_PRESETS.get(quality, {})
 
-        self.window.after(0, lambda: self.phase_text.set("Exporting audio file..."))
+        _call_in_window(self.window, lambda: self.phase_text.set("Exporting audio file..."))
         export_audio_segment(
             combined,
             output_path,
@@ -4573,15 +4691,16 @@ class DocumentToAudioWizard:
         self.pause_button_text.set("Pause")
 
     def _on_close(self) -> None:
-        if self.worker and self.worker.is_alive():
+        if self._processing:
             if not ask_yes_no(
                 self.window,
                 "Processing in progress",
                 "A conversion job is running. Stop it and close?",
             ):
                 return
+            # The worker notices after its current chunk; its later updates are
+            # skipped once the window is gone, so there is no need to wait here.
             self._stop_processing()
-            self.worker.join(timeout=3)
         self.window.destroy()
 
     def _update_doc_status(self, doc_path: Path, status: str) -> None:
@@ -4601,20 +4720,20 @@ class DocumentToAudioWizard:
         self.file_bar["value"] = value
         self.file_text.set(text)
 
-    def _finish(self, error: str | None) -> None:
+    def _finish(self, error: str | None, *, summary: str | None = None) -> None:
         def apply() -> None:
             self._set_buttons_state(processing=False)
             if error:
                 self.phase_text.set(error)
-                self.overall_text.set("Failed")
+                self.overall_text.set("Stopped" if error == self.STOPPED_MESSAGE else "Failed")
             else:
-                self.phase_text.set("Conversion complete.")
+                self.phase_text.set(summary or "Conversion complete.")
                 self.overall_bar["value"] = 100
-                self.overall_text.set("Done")
+                self.overall_text.set("Finished with problems" if summary else "Done")
                 self.file_bar["value"] = 100
                 self.file_text.set("")
-                self.app.enqueue_log("Document conversion complete.")
-        self.window.after(0, apply)
+                self.app.enqueue_log(summary or "Document conversion complete.")
+        _call_in_window(self.window, apply)
 
     def _rebuild_styles(self) -> None:
         """Refresh wizard styles after theme change."""
@@ -4647,21 +4766,22 @@ class LanguageLearningWizard:
         # State variables
         self.preset_var = StringVar(value=self.settings.get("preset", "A2"))
         self.lang_var = StringVar(value=language_display_name(normalize_learning_language(self.settings.get("language"))))
-        self.level_var = IntVar(value=self.settings.get("level", 1))
-        self.count_var = IntVar(value=self.settings.get("count", 15))
-        self.max_length_var = IntVar(value=self.settings.get("max_length", 80))
-        self.plural_chance_var = DoubleVar(value=self.settings.get("plural_chance", 0.3))
+        # Editable numbers are plain text while typing and checked in _collect_settings.
+        self.level_var = StringVar(value=str(self.settings.get("level", 1)))
+        self.count_var = StringVar(value=str(self.settings.get("count", 15)))
+        self.max_length_var = StringVar(value=str(self.settings.get("max_length", 80)))
+        self.plural_percent_var = StringVar(value=self._percent_text(self.settings.get("plural_chance", 0.3)))
         self.seed_var = StringVar(value=str(self.settings.get("seed") or ""))
         self.top_n_var = StringVar(value=str(self.settings.get("top_n") or ""))
         self.base_word_var = StringVar(value=self.settings.get("base_word") or "")
-        self.base_word_count_var = IntVar(value=self.settings.get("base_word_count", 10))
+        self.base_word_count_var = StringVar(value=str(self.settings.get("base_word_count", 10)))
         self.base_template_var = StringVar(value=self.settings.get("base_template") or "")
         self.vary_role_var = StringVar(value=self.settings.get("vary_role") or "")
         self.vary_words_var = StringVar(value=self.settings.get("vary_words") or "")
 
         # Practice pacing remains specific to generated pairs. Voice settings
         # live in the main window so there is one source of truth.
-        self.pair_pause_var = IntVar(value=self.settings.get("pair_pause_ms", 2000))
+        self.pair_pause_var = StringVar(value=str(self.settings.get("pair_pause_ms", 2000)))
         self.repeat_target_sentence_var = BooleanVar(
             value=self.settings.get("repeat_target_sentence", False)
         )
@@ -4671,19 +4791,30 @@ class LanguageLearningWizard:
         self.stop_event = threading.Event()
         self.session_state = SessionState.IDLE
         self._job_id = 0
+        self._applying_preset = False
 
         self._build_ui()
+        self.window.protocol("WM_DELETE_WINDOW", self._on_close)
+        _bind_escape(self.window, self._on_close)
         if not self.availability.available:
-            self.window.protocol("WM_DELETE_WINDOW", self._on_close)
             return
         self._validate_language()
-        self._apply_preset()
+        # Saved values win over the preset they started from.
+        self._on_preset_value_edited()
 
         # Traces
         self.preset_var.trace_add("write", self._on_preset_changed)
         self.lang_var.trace_add("write", self._on_language_changed)
+        for var in (self.level_var, self.count_var, self.max_length_var, self.plural_percent_var):
+            var.trace_add("write", self._on_preset_value_edited)
 
-        self.window.protocol("WM_DELETE_WINDOW", self._on_close)
+    @staticmethod
+    def _percent_text(chance: object) -> str:
+        """Show a stored 0-1 chance as a whole percentage."""
+        try:
+            return str(round(min(1.0, max(0.0, float(chance))) * 100))
+        except (TypeError, ValueError):
+            return "30"
 
     def _check_language_practice_available(self) -> None:
         """Compatibility wrapper for callers that used the old eager check."""
@@ -4726,7 +4857,7 @@ class LanguageLearningWizard:
         # Header with preset and language
         header = ttk.Frame(main)
         header.grid(row=0, column=0, sticky="ew", pady=(0, 12))
-        header.columnconfigure(2, weight=1)
+        header.columnconfigure(4, weight=1)
 
         ttk.Label(header, text="Preset").grid(row=0, column=0, sticky="w", padx=(0, 6))
         self.preset_box = ttk.Combobox(
@@ -4748,7 +4879,7 @@ class LanguageLearningWizard:
         )
         self.lang_box.grid(row=0, column=3, sticky="w", padx=(0, 18))
 
-        ttk.Button(header, text="Save as Defaults", command=self._save_preset).grid(row=0, column=4, sticky="e")
+        ttk.Button(header, text="Save as defaults", command=self._save_preset).grid(row=0, column=5, sticky="e")
 
         # Keep the primary actions visible even when the generator settings
         # need more vertical space.
@@ -4766,7 +4897,7 @@ class LanguageLearningWizard:
         settings_panels.columnconfigure(0, weight=1)
 
         # Generator Settings
-        gen_frame = ttk.LabelFrame(settings_panels, text="Generator Settings", padding=10)
+        gen_frame = ttk.LabelFrame(settings_panels, text="Generator settings", padding=10)
         gen_frame.grid(row=0, column=0, sticky="nsew")
         gen_frame.columnconfigure(1, weight=1)
 
@@ -4784,8 +4915,8 @@ class LanguageLearningWizard:
         make_validated_entry(gen_frame, self.max_length_var, validator="int", width=8).grid(row=row, column=1, sticky="w", pady=4)
         row += 1
 
-        ttk.Label(gen_frame, text="Plural %").grid(row=row, column=0, sticky="w", pady=4)
-        make_validated_entry(gen_frame, self.plural_chance_var, validator="float", width=8).grid(row=row, column=1, sticky="w", pady=4)
+        ttk.Label(gen_frame, text="Plural sentences (%)").grid(row=row, column=0, sticky="w", pady=4)
+        make_validated_entry(gen_frame, self.plural_percent_var, validator="int", width=8).grid(row=row, column=1, sticky="w", pady=4)
         row += 1
 
         ttk.Label(gen_frame, text="Seed (optional)").grid(row=row, column=0, sticky="w", pady=4)
@@ -4866,15 +4997,34 @@ class LanguageLearningWizard:
         if self.preset_var.get() != "Custom":
             self._apply_preset()
 
+    def _preset_values(self, preset: str) -> list[tuple[StringVar, str]]:
+        """Each control a preset fills in, with the text it should show."""
+        p = CEFR_PRESETS[preset]
+        return [
+            (self.level_var, str(p["level"])),
+            (self.count_var, str(p["count"])),
+            (self.max_length_var, str(p["max_length"])),
+            (self.plural_percent_var, self._percent_text(p["plural_chance"])),
+        ]
+
     def _apply_preset(self) -> None:
         preset = self.preset_var.get()
         if preset in CEFR_PRESETS:
-            p = CEFR_PRESETS[preset]
-            self.level_var.set(p["level"])
-            self.count_var.set(p["count"])
-            self.max_length_var.set(p["max_length"])
-            self.plural_chance_var.set(p["plural_chance"])
-            self.settings.update(p)
+            self._applying_preset = True
+            try:
+                for var, text in self._preset_values(preset):
+                    var.set(text)
+            finally:
+                self._applying_preset = False
+            self.settings.update(CEFR_PRESETS[preset])
+
+    def _on_preset_value_edited(self, *_args) -> None:
+        """Switch to Custom once the values no longer match the named preset."""
+        preset = self.preset_var.get()
+        if self._applying_preset or preset not in CEFR_PRESETS:
+            return
+        if any(var.get().strip() != text for var, text in self._preset_values(preset)):
+            self.preset_var.set("Custom")
 
     def _on_language_changed(self, *_args) -> None:
         self._validate_language()
@@ -4884,29 +5034,51 @@ class LanguageLearningWizard:
             self.base_template_var.set("")
 
     def _save_preset(self) -> None:
-        """Save current settings as a custom preset."""
-        self.settings = self._collect_settings()
+        """Save the current values as the defaults for next time."""
+        try:
+            self.settings = self._collect_settings()
+        except ValueError as exc:
+            show_error(self.window, "Please check the settings", str(exc))
+            return
         self.app.settings["language_learning"] = self.settings
         save_app_settings(self.app.settings)
-        self.status_var.set("Preset saved")
+        self.status_var.set("Saved. These settings will be here next time.")
         self.window.after(2000, lambda: self.status_var.set("Ready"))
 
+    @staticmethod
+    def _whole_number(var, label: str, minimum: int, maximum: int | None = None) -> int:
+        """Read a number field, explaining in plain words what is expected."""
+        limits = f"{minimum} or more" if maximum is None else f"from {minimum} to {maximum}"
+        try:
+            value = int(str(var.get()).strip())
+        except ValueError:
+            value = None
+        if value is None or value < minimum or (maximum is not None and value > maximum):
+            raise ValueError(f"\u201c{label}\u201d needs a whole number, {limits}.")
+        return value
+
     def _collect_settings(self) -> dict:
+        """The current values, or a ValueError with a message meant for the user."""
+        seed_text = self.seed_var.get().strip()
+        try:
+            seed = int(seed_text) if seed_text else None
+        except ValueError:
+            raise ValueError("\u201cSeed\u201d needs a whole number, or can be left empty.") from None
         return {
             "preset": self.preset_var.get(),
             "language": normalize_learning_language(self.lang_var.get()),
-            "level": self.level_var.get(),
-            "count": self.count_var.get(),
-            "max_length": self.max_length_var.get(),
-            "plural_chance": self.plural_chance_var.get(),
-            "seed": int(self.seed_var.get()) if self.seed_var.get().strip() else None,
-            "top_n": int(self.top_n_var.get()) if self.top_n_var.get().strip() else None,
+            "level": self._whole_number(self.level_var, "Level", 0, 3),
+            "count": self._whole_number(self.count_var, "Count", 1),
+            "max_length": self._whole_number(self.max_length_var, "Max words", 1),
+            "plural_chance": self._whole_number(self.plural_percent_var, "Plural sentences (%)", 0, 100) / 100,
+            "seed": seed,
+            "top_n": self._whole_number(self.top_n_var, "Top N words", 1) if self.top_n_var.get().strip() else None,
             "base_word": self.base_word_var.get().strip() or None,
-            "base_word_count": self.base_word_count_var.get(),
+            "base_word_count": self._whole_number(self.base_word_count_var, "Min count", 1),
             "base_template": self.base_template_var.get().strip() or None,
             "vary_role": self.vary_role_var.get().strip() or None,
             "vary_words": self.vary_words_var.get().strip() or None,
-            "pair_pause_ms": self.pair_pause_var.get(),
+            "pair_pause_ms": self._whole_number(self.pair_pause_var, "Pause between pairs (ms)", 0),
             "repeat_target_sentence": self.repeat_target_sentence_var.get(),
         }
 
@@ -4922,42 +5094,34 @@ class LanguageLearningWizard:
             return
         if not self.availability.available or not self._validate_language():
             return
-        options = self._generation_options()
+        try:
+            options = self._generation_options()
+        except ValueError as exc:
+            show_error(self.window, "Please check the settings", str(exc))
+            return
         self.stop_event.clear()
         self._job_id += 1
         job_id = self._job_id
         self._set_session_state(SessionState.GENERATING)
 
-        def worker():
+        def worker() -> None:
             try:
                 pairs = self._generate_pairs(options)
+            except Exception as exc:  # the companion library raises its own types; always report back
                 if not self.stop_event.is_set():
-                    self.window.after(0, lambda: self._handoff_pairs(pairs, job_id, speak))
-            except Exception as exc:
-                if not self.stop_event.is_set():
-                    self.window.after(0, lambda e=exc: self._on_generate_error(e))
-            finally:
-                if self.stop_event.is_set():
-                    self.window.after(0, lambda: self._set_session_state(SessionState.IDLE, "Stopped."))
+                    _call_in_window(self.window, lambda e=exc: self._on_generate_error(e))
+                return
+            if not self.stop_event.is_set():
+                _call_in_window(self.window, lambda: self._handoff_pairs(pairs, job_id, speak))
 
         self.worker = threading.Thread(target=worker, daemon=True)
         self.worker.start()
 
     def _generation_options(self) -> dict[str, object]:
-        return {
-            "language": normalize_learning_language(self.lang_var.get()),
-            "level": self.level_var.get(),
-            "count": self.count_var.get(),
-            "max_length": self.max_length_var.get(),
-            "plural_chance": self.plural_chance_var.get(),
-            "seed": int(self.seed_var.get()) if self.seed_var.get().strip() else None,
-            "top_n": int(self.top_n_var.get()) if self.top_n_var.get().strip() else None,
-            "base_word": self.base_word_var.get().strip(),
-            "base_word_count": self.base_word_count_var.get(),
-            "base_template": self.base_template_var.get().strip(),
-            "vary_role": self.vary_role_var.get().strip(),
-            "vary_words": self.vary_words_var.get().strip(),
-        }
+        options = self._collect_settings()
+        for name in ("base_word", "base_template", "vary_role", "vary_words"):
+            options[name] = options[name] or ""
+        return options
 
     def _generate_pairs(self, options: dict[str, object]) -> list[tuple[str, str]]:
         """Call language-practice library to generate sentence pairs."""
@@ -5030,14 +5194,30 @@ class LanguageLearningWizard:
     def _handoff_pairs(self, pairs: list[tuple[str, str]], job_id: int | None, speak: bool) -> None:
         if job_id is not None and job_id != self._job_id:
             return
+        if not pairs:
+            self._set_session_state(
+                SessionState.IDLE, "No sentences matched these settings. A higher word limit or level may help."
+            )
+            return
+        try:
+            settings = self._collect_settings()
+        except ValueError as exc:  # a field was edited while the sentences were being made
+            self._set_session_state(SessionState.IDLE, "Ready")
+            show_error(self.window, "Please check the settings", str(exc))
+            return
+        if self.app.get_text_content().strip() and not self.app._check_dirty_and_confirm():
+            self._set_session_state(
+                SessionState.IDLE, "Your text was kept. Generate again whenever you are ready to replace it."
+            )
+            return
         self.app.activate_language_practice(
             pairs,
-            normalize_learning_language(self.lang_var.get()),
-            max(0, self.pair_pause_var.get()),
+            settings["language"],
+            settings["pair_pause_ms"],
             repeat_target_sentence=self.repeat_target_sentence_var.get(),
             speak=speak,
         )
-        self.app.settings["language_learning"] = self._collect_settings()
+        self.app.settings["language_learning"] = settings
         save_app_settings(self.app.settings)
         self.window.destroy()
 
@@ -5054,42 +5234,47 @@ class LanguageLearningWizard:
         self.speak_button.configure(state="disabled" if active else "normal")
 
     def _on_close(self) -> None:
-        # Save settings
+        self.stop_event.set()
         if self.availability.available:
-            self.app.settings["language_learning"] = self._collect_settings()
-        save_app_settings(self.app.settings)
-        if self.worker and self.worker.is_alive():
-            self.stop_event.set()
-            self.worker.join(timeout=1)
+            try:
+                self.app.settings["language_learning"] = self._collect_settings()
+            except ValueError:
+                # An unfinished number must never trap someone in the window;
+                # the previously saved settings simply stay as they were.
+                self.app.enqueue_log("Language Learning closed; an incomplete number was not saved.")
+            else:
+                save_app_settings(self.app.settings)
         self.window.destroy()
 
     def _rebuild_styles(self) -> None:
         """Refresh wizard styles after theme change."""
-        if hasattr(self, "output_text"):
-            self.output_text.configure(
-                bg=TEXT_BG,
-                fg=THEMES[CURRENT_THEME]["label_fg"],
-                insertbackground=ACCENT,
-                highlightbackground=TEXT_BORDER,
-                highlightcolor=ACCENT,
-            )
         self.window.update_idletasks()
 
 
 class SettingsDialog:
+    FONT_SIZE_MIN = 9
+    FONT_SIZE_MAX = 24
+
     def __init__(self, app: "App") -> None:
         self.app = app
         self.window = Toplevel(app.root)
         self.window.title("Settings")
-        self.window.geometry("640x520")
+        self.window.geometry("680x540")
+        self.window.minsize(600, 460)
         self.window.transient(app.root)
         self.window.grab_set()
 
         self.settings = app.settings.copy()
 
+        # A ttk frame fills the window so the theme's background shows everywhere.
+        body = ttk.Frame(self.window, padding=12)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
+
         # Notebook with tabs
-        self.notebook = ttk.Notebook(self.window)
-        self.notebook.pack(fill="both", expand=True, padx=12, pady=12)
+        self.notebook = ttk.Notebook(body)
+        self.notebook.grid(row=0, column=0, sticky="nsew", pady=(0, 12))
 
         self._build_general_tab()
         self._build_audio_tab()
@@ -5097,12 +5282,25 @@ class SettingsDialog:
         self._build_advanced_tab()
 
         # Button bar
-        btn_frame = ttk.Frame(self.window)
-        btn_frame.pack(fill="x", padx=12, pady=(0, 12))
-        ttk.Button(btn_frame, text="OK", command=self._on_ok).pack(side="right")
+        btn_frame = ttk.Frame(body)
+        btn_frame.grid(row=1, column=0, sticky="ew")
+        ttk.Button(btn_frame, text="OK", style="Accent.TButton", command=self._on_ok).pack(side="right")
         ttk.Button(btn_frame, text="Cancel", command=self._on_cancel).pack(side="right", padx=(0, 8))
         ttk.Button(btn_frame, text="Apply", command=self._on_apply).pack(side="right", padx=(0, 8))
-        ttk.Button(btn_frame, text="Reset to Defaults", command=self._on_reset).pack(side="left")
+        ttk.Button(btn_frame, text="Reset to defaults", command=self._on_reset).pack(side="left")
+
+        _bind_escape(self.window, self._on_cancel)
+        self.window.bind("<Return>", self._on_enter)
+        self.window.bind("<KP_Enter>", self._on_enter)
+        self.window.focus_set()
+
+    def _on_enter(self, event) -> str:
+        """Enter confirms, but on a focused button it presses that button."""
+        if event.widget.winfo_class() == "TButton":
+            event.widget.invoke()
+        else:
+            self._on_ok()
+        return "break"
 
     def _build_general_tab(self) -> None:
         frame = ttk.Frame(self.notebook, padding=12)
@@ -5110,12 +5308,12 @@ class SettingsDialog:
         frame.columnconfigure(1, weight=1)
 
         row = 0
-        ttk.Label(frame, text="Default Engine").grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Label(frame, text="Default engine").grid(row=row, column=0, sticky="w", pady=6)
         self.general_engine_var = StringVar(value=self.settings.get("general", {}).get("default_engine", ENGINE_AUTO))
         ttk.Combobox(frame, textvariable=self.general_engine_var, values=[ENGINE_AUTO, ENGINE_PIPER, ENGINE_XTTS, ENGINE_POCKET], state="readonly", width=20).grid(row=row, column=1, sticky="w", pady=6)
 
         row += 1
-        ttk.Label(frame, text="Default Language").grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Label(frame, text="Default language").grid(row=row, column=0, sticky="w", pady=6)
         default_language = normalize_general_language(
             self.settings.get("general", {}).get("default_language")
         )
@@ -5123,7 +5321,7 @@ class SettingsDialog:
         ttk.Combobox(frame, textvariable=self.general_lang_var, values=[language_display_name(c) for c in available_languages(self.app.piper_voice_options)], state="readonly", width=20).grid(row=row, column=1, sticky="w", pady=6)
 
         row += 1
-        ttk.Label(frame, text="Default Output Folder").grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Label(frame, text="Default output folder").grid(row=row, column=0, sticky="w", pady=6)
         self.general_output_var = StringVar(value=self.settings.get("paths", {}).get("output_folder", str(get_default_music_folder())))
         out_frame = ttk.Frame(frame)
         out_frame.grid(row=row, column=1, sticky="ew", pady=6)
@@ -5133,7 +5331,7 @@ class SettingsDialog:
 
         row += 1
         self.general_autosave_var = BooleanVar(value=self.settings.get("general", {}).get("auto_save_output_folder", True))
-        ttk.Checkbutton(frame, text="Auto-save output folder", variable=self.general_autosave_var).grid(row=row, column=0, columnspan=2, sticky="w", pady=6)
+        ttk.Checkbutton(frame, text="Remember the last output folder", variable=self.general_autosave_var).grid(row=row, column=0, columnspan=2, sticky="w", pady=6)
 
         row += 1
         self.general_confirm_exit_var = BooleanVar(value=self.settings.get("general", {}).get("confirm_on_exit", True))
@@ -5150,17 +5348,17 @@ class SettingsDialog:
         frame.columnconfigure(1, weight=1)
 
         row = 0
-        ttk.Label(frame, text="Default Output Format").grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Label(frame, text="Default output format").grid(row=row, column=0, sticky="w", pady=6)
         self.audio_format_var = StringVar(value=self.settings.get("audio", {}).get("default_format", "MP3"))
         ttk.Combobox(frame, textvariable=self.audio_format_var, values=list(SUPPORTED_OUTPUT_FORMATS.values()), state="readonly", width=20).grid(row=row, column=1, sticky="w", pady=6)
 
         row += 1
-        ttk.Label(frame, text="MP3 Quality").grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Label(frame, text="MP3 quality").grid(row=row, column=0, sticky="w", pady=6)
         self.audio_mp3_var = StringVar(value=self.settings.get("audio", {}).get("mp3_quality", "64 kbps"))
         ttk.Combobox(frame, textvariable=self.audio_mp3_var, values=list(MP3_QUALITY_PRESETS.keys()), state="readonly", width=30).grid(row=row, column=1, sticky="w", pady=6)
 
         row += 1
-        ttk.Label(frame, text="OGG Quality").grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Label(frame, text="OGG quality").grid(row=row, column=0, sticky="w", pady=6)
         self.audio_ogg_var = StringVar(value=self.settings.get("audio", {}).get("ogg_quality", "High (q5)"))
         ttk.Combobox(frame, textvariable=self.audio_ogg_var, values=list(OGG_QUALITY_PRESETS.keys()), state="readonly", width=30).grid(row=row, column=1, sticky="w", pady=6)
 
@@ -5175,9 +5373,12 @@ class SettingsDialog:
         ttk.Combobox(frame, textvariable=self.appearance_theme_var, values=["light", "dark", "high_contrast"], state="readonly", width=20).grid(row=row, column=1, sticky="w", pady=6)
 
         row += 1
-        ttk.Label(frame, text="Font Size").grid(row=row, column=0, sticky="w", pady=6)
-        self.appearance_font_var = IntVar(value=self.settings.get("ui", {}).get("font_size", 11))
-        ttk.Spinbox(frame, from_=9, to=14, textvariable=self.appearance_font_var, width=8).grid(row=row, column=1, sticky="w", pady=6)
+        ttk.Label(frame, text="Font size").grid(row=row, column=0, sticky="w", pady=6)
+        self.appearance_font_var = StringVar(value=str(self.settings.get("ui", {}).get("font_size", 11)))
+        self.appearance_font_box = ttk.Spinbox(
+            frame, from_=self.FONT_SIZE_MIN, to=self.FONT_SIZE_MAX, textvariable=self.appearance_font_var, width=8
+        )
+        self.appearance_font_box.grid(row=row, column=1, sticky="w", pady=6)
 
         row += 1
         self.appearance_compact_var = BooleanVar(value=self.settings.get("ui", {}).get("toolbar_compact", False))
@@ -5193,40 +5394,54 @@ class SettingsDialog:
         frame.columnconfigure(1, weight=1)
 
         row = 0
-        ttk.Label(frame, text="XTTS License Accepted").grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Label(frame, text="XTTS license").grid(row=row, column=0, sticky="w", pady=6)
         self.advanced_xtts_var = BooleanVar(value=self.settings.get("general", {}).get("xtts_license_accepted", False))
         ttk.Checkbutton(frame, text="I accept the Coqui CPML license for XTTS v2", variable=self.advanced_xtts_var).grid(row=row, column=1, sticky="w", pady=6)
 
         row += 1
-        ttk.Label(frame, text="Piper Voice Directory").grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Label(frame, text="Piper voice folder").grid(row=row, column=0, sticky="w", pady=6)
         self.advanced_piper_dir_var = StringVar(value=self.settings.get("paths", {}).get("piper_voice_dir", "voices/piper"))
         dir_frame = ttk.Frame(frame)
         dir_frame.grid(row=row, column=1, sticky="ew", pady=6)
+        dir_frame.columnconfigure(0, weight=1)
         ttk.Entry(dir_frame, textvariable=self.advanced_piper_dir_var).grid(row=0, column=0, sticky="ew")
         ttk.Button(dir_frame, text="Browse…", command=lambda: self._pick_dir(self.advanced_piper_dir_var)).grid(row=0, column=1, padx=(6, 0))
 
         row += 1
-        ttk.Label(frame, text="Pocket Voice Directory").grid(row=row, column=0, sticky="w", pady=6)
+        ttk.Label(frame, text="Pocket voice folder").grid(row=row, column=0, sticky="w", pady=6)
         self.advanced_pocket_dir_var = StringVar(value=self.settings.get("paths", {}).get("pocket_voice_dir", "voices/pocket"))
         dir_frame2 = ttk.Frame(frame)
         dir_frame2.grid(row=row, column=1, sticky="ew", pady=6)
+        dir_frame2.columnconfigure(0, weight=1)
         ttk.Entry(dir_frame2, textvariable=self.advanced_pocket_dir_var).grid(row=0, column=0, sticky="ew")
         ttk.Button(dir_frame2, text="Browse…", command=lambda: self._pick_dir(self.advanced_pocket_dir_var)).grid(row=0, column=1, padx=(6, 0))
 
         row += 1
-        ttk.Button(frame, text="Reset All Settings to Defaults", command=self._on_reset).grid(row=row, column=0, columnspan=2, pady=(12, 0))
+        ttk.Button(frame, text="Reset all settings to defaults", command=self._on_reset).grid(row=row, column=0, columnspan=2, pady=(12, 0))
 
     def _pick_dir(self, var: StringVar) -> None:
         folder = ask_directory_top(self.window, title="Choose Directory", initialdir=var.get())
         if folder:
             var.set(folder)
 
+    def _font_size(self) -> int:
+        try:
+            size = int(str(self.appearance_font_var.get()).strip())
+        except ValueError:
+            size = 0
+        if not self.FONT_SIZE_MIN <= size <= self.FONT_SIZE_MAX:
+            raise ValueError(
+                f"Font size needs a whole number from {self.FONT_SIZE_MIN} to {self.FONT_SIZE_MAX}. "
+                "Your other changes are still here, ready to save."
+            )
+        return size
+
     def _collect_settings(self) -> dict:
+        """The chosen values, or a ValueError with a message meant for the user."""
         return {
             "general": {
                 "default_engine": self.general_engine_var.get(),
                 "default_language": language_code_from_display(self.general_lang_var.get()),
-                "output_folder": self.general_output_var.get(),
                 "auto_save_output_folder": self.general_autosave_var.get(),
                 "confirm_on_exit": self.general_confirm_exit_var.get(),
                 "xtts_license_accepted": self.advanced_xtts_var.get(),
@@ -5238,7 +5453,7 @@ class SettingsDialog:
             },
             "ui": {
                 "theme": self.appearance_theme_var.get(),
-                "font_size": self.appearance_font_var.get(),
+                "font_size": self._font_size(),
                 "toolbar_compact": self.appearance_compact_var.get(),
                 "sidebar_collapsed": self.appearance_sidebar_var.get(),
             },
@@ -5249,42 +5464,65 @@ class SettingsDialog:
             },
         }
 
-    def _apply_settings(self, settings: dict) -> None:
-        self.app.settings.update(settings)
+    def _apply_settings(self, settings: dict, *, replace: bool = False) -> None:
+        """Save ``settings`` and hand them to the running app.
+
+        Sections are merged, so keys this dialog does not show are preserved.
+        With ``replace`` everything else goes back to its default as well.
+        """
+        previous = json.loads(json.dumps(self.app.settings))
+        if replace:
+            self.app.settings.clear()
+        for section, values in settings.items():
+            current = self.app.settings.get(section)
+            if isinstance(values, dict) and isinstance(current, dict):
+                current.update(values)
+            else:
+                self.app.settings[section] = values
         save_app_settings(self.app.settings)
-        # Apply theme immediately if changed
-        theme_name = settings.get("ui", {}).get("theme", "light")
-        resolved = resolve_theme(theme_name)
-        apply_theme(resolved, self.app.root)
+        apply_theme(resolve_theme(settings.get("ui", {}).get("theme", "light")), self.app.root)
         self.app._rebuild_styles()
-        # Refresh voice directories if changed
-        piper_dir = settings.get("paths", {}).get("piper_voice_dir")
-        pocket_dir = settings.get("paths", {}).get("pocket_voice_dir")
-        if piper_dir is not None:
-            self.app.piper_voice_options = discover_local_piper_voices()
-            self.app.reload_piper_voices()
-        if pocket_dir is not None and hasattr(self.app, "pocket_voice"):
-            self.app.pocket_voice.set(pocket_default_voice("hu"))
-        # Refresh wizard dialogs if open
         for wizard_attr in ("voice_wizard", "doc_wizard", "lang_learning_wizard"):
             wizard = getattr(self.app, wizard_attr, None)
             if wizard and wizard.window.winfo_exists():
                 wizard._rebuild_styles()
+        # Fonts, folders and toolbar belong to the main window, which applies them itself.
+        if hasattr(self.app, "on_settings_applied"):
+            self.app.on_settings_applied(previous)
 
     def _on_ok(self) -> None:
-        self._apply_settings(self._collect_settings())
-        self.window.destroy()
+        if self._on_apply():
+            self.window.destroy()
 
     def _on_cancel(self) -> None:
         self.window.destroy()
 
-    def _on_apply(self) -> None:
-        self._apply_settings(self._collect_settings())
+    def _on_apply(self) -> bool:
+        """Save the choices; returns False (keeping the dialog open) if one needs attention."""
+        try:
+            settings = self._collect_settings()
+        except ValueError as exc:
+            show_error(self.window, "Please check the font size", str(exc))
+            self.notebook.select(self.appearance_font_box.master)
+            self.appearance_font_box.focus_set()
+            return False
+        return self._save_and_apply(settings)
+
+    def _save_and_apply(self, settings: dict, *, replace: bool = False) -> bool:
+        try:
+            self._apply_settings(settings, replace=replace)
+        except OSError as exc:
+            show_error(
+                self.window, "Settings could not be saved",
+                f"{exc}\n\nPlease check that the app folder is writable, then try again.",
+            )
+            return False
+        return True
 
     def _on_reset(self) -> None:
         if ask_yes_no(self.window, "Reset Settings", "Reset all settings to defaults? This cannot be undone."):
-            self.app.settings = {}
-            save_app_settings(self.app.settings)
+            if not self._save_and_apply(normalize_app_settings({}), replace=True):
+                return
             # Reopen with defaults
             self.window.destroy()
             SettingsDialog(self.app)
@@ -6592,7 +6830,7 @@ class App:
             return
         subprocess.Popen(["xdg-open", str(path)])
 
-    def show_generation_modal(self, output_path: Path) -> None:  # pragma: no cover
+    def show_generation_modal(self, output_path: Path) -> None:
         if self.generation_modal is not None and self.generation_modal.winfo_exists():
             self.generation_modal.destroy()
 

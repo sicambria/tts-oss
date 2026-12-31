@@ -118,7 +118,9 @@ def real_app(tmp_path, monkeypatch):
     yield live
     try:
         for job in root.tk.splitlist(root.tk.call("after", "info")):
-            root.after_cancel(job)
+            # Not root.after_cancel(): that deletes the timer's command, and destroying
+            # the window that owns it would then fail and leave this root behind.
+            root.tk.call("after", "cancel", job)
         root.destroy()
     except tkinter.TclError:
         pass
