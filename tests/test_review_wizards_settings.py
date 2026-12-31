@@ -41,6 +41,7 @@ def test_ok_keeps_the_chosen_pocket_voice(dialog):
 def test_font_size_is_checked_with_a_visible_message(dialog, monkeypatch, size):
     messages = []
     monkeypatch.setattr(app_module.messagebox, "showerror", lambda title, text, **_k: messages.append(text))
+    app_module.save_app_settings(dialog.app.settings)
     before = app_module.APP_SETTINGS_PATH.read_text(encoding="utf-8")
     dialog.dialog.appearance_font_var.set(size)
     dialog.dialog.appearance_theme_var.set("dark")

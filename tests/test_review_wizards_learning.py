@@ -69,7 +69,8 @@ def errors(monkeypatch):
 
 
 def write(live, text):
-    live.app._hide_text_placeholder()
+    live.app.text.focus_force()  # clears the hint, as clicking into the editor does
+    live.settle()
     live.app.text.delete("1.0", "end")
     live.app.text.insert("1.0", text)
     live.settle()
