@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import locale
 import logging
@@ -61,44 +62,67 @@ ENGINE_POCKET = "Pocket TTS"
 POCKET_DEFAULT_VOICE = "alba"
 POCKET_VOICE_DIR = Path.cwd() / "voices" / "pocket"
 LANGUAGE_PRACTICE_MODULE_DIR = Path(__file__).resolve().parent / "modules" / "language-practice"
-# XTTS v2 built-in speaker names (from Coqui TTS)
+# XTTS v2 built-in speakers. These are the exact keys of the speakers_xtts.pth file
+# that ships with the model; any other spelling is unknown to it.
 XTTS_BUILTIN_SPEAKERS = [
     "Ana Florence",
-    "Andrew",
-    "Annmarie",
-    "Asya",
-    "Brenda",
-    "Camilla",
-    "Clara",
-    "Craig",
-    "Daisy",
-    "Eleanor",
-    "Elias",
-    "Elliot",
-    "Eric",
-    "Ethan",
-    "Frederick",
-    "Gigi",
-    "Graham",
-    "Helena",
-    "Iara",
-    "Jade",
-    "John",
-    "Lily",
-    "Mara",
-    "Mason",
-    "Mia",
-    "Morgan",
-    "Nadine",
-    "Patricia",
-    "Ryan",
-    "Sabrina",
-    "Sam",
-    "Sarah",
-    "Sienna",
-    "Thomas",
-    "Victor",
-    "Xenia",
+    "Aaron Dreschner",
+    "Abrahan Mack",
+    "Adde Michal",
+    "Alexandra Hisakawa",
+    "Alison Dietlinde",
+    "Alma María",
+    "Andrew Chipper",
+    "Annmarie Nele",
+    "Asya Anara",
+    "Badr Odhiambo",
+    "Baldur Sanjin",
+    "Barbora MacLean",
+    "Brenda Stern",
+    "Camilla Holmström",
+    "Chandra MacFarland",
+    "Claribel Dervla",
+    "Craig Gutsy",
+    "Daisy Studious",
+    "Damien Black",
+    "Damjan Chapman",
+    "Dionisio Schuyler",
+    "Eugenio Mataracı",
+    "Ferran Simen",
+    "Filip Traverse",
+    "Gilberto Mathias",
+    "Gitta Nikolina",
+    "Gracie Wise",
+    "Henriette Usha",
+    "Ige Behringer",
+    "Ilkin Urbano",
+    "Kazuhiko Atallah",
+    "Kumar Dahl",
+    "Lidiya Szekeres",
+    "Lilya Stainthorpe",
+    "Ludvig Milivoj",
+    "Luis Moray",
+    "Maja Ruoho",
+    "Marcos Rudaski",
+    "Narelle Moon",
+    "Nova Hogarth",
+    "Rosemary Okafor",
+    "Royston Min",
+    "Sofia Hellen",
+    "Suad Qasim",
+    "Szofi Granger",
+    "Tammie Ema",
+    "Tammy Grit",
+    "Tanja Adelina",
+    "Torcull Diarmuid",
+    "Uta Obando",
+    "Viktor Eka",
+    "Viktor Menelaos",
+    "Vjollca Johnnie",
+    "Wulf Carlevaro",
+    "Xavier Hayasaka",
+    "Zacharie Aimilios",
+    "Zofija Kendrick",
 ]
 POCKET_LANG_MAP: dict[str, str] = {
     "en": "english",
@@ -752,6 +776,34 @@ _ABBREVIATIONS = frozenset({"mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.", 
 _CLOSING_QUOTES_OR_BRACKETS = "\"'”’)]}"
 
 
+# Sentence and clause endings of scripts that are written without spaces.
+_DENSE_SENTENCE_ENDS = "。！？｡"
+_DENSE_CLAUSE_ENDS = "，、；："
+_DENSE_SCRIPT = re.compile(r"[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]")
+
+
+def _chunk_tokens(text: str, max_chars: int) -> list[re.Match[str]]:
+    """Words of ``text``, dividing Chinese and Japanese runs longer than ``max_chars``.
+
+    Those scripts put no spaces between sentences, so a whole page can be one
+    "word". Such runs break after a sentence, else a clause, else at the limit.
+    """
+    room = max(1, max_chars - 4)
+    closing = re.escape(_CLOSING_QUOTES_OR_BRACKETS + "」』）")
+    piece = re.compile(
+        rf"[^{_DENSE_SENTENCE_ENDS}]{{1,{room}}}[{_DENSE_SENTENCE_ENDS}][{closing}]{{0,3}}"
+        rf"|.{{1,{room}}}[{_DENSE_CLAUSE_ENDS}]"
+        rf"|.{{1,{max_chars}}}"
+    )
+    tokens: list[re.Match[str]] = []
+    for word in re.finditer(r"\S+", text):
+        if word.end() - word.start() <= max_chars or not _DENSE_SCRIPT.search(word.group()):
+            tokens.append(word)
+        else:
+            tokens.extend(piece.finditer(text, word.start(), word.end()))
+    return tokens
+
+
 def find_word_start_offset(text: str, offset: int) -> int | None:
     clamped = max(0, min(offset, len(text)))
     for match in re.finditer(r"\S+", text):
@@ -763,6 +815,8 @@ def find_word_start_offset(text: str, offset: int) -> int | None:
 
 
 def _ends_at_terminal_boundary(text: str, match: re.Match[str]) -> bool:
+    if match.group().rstrip(_CLOSING_QUOTES_OR_BRACKETS + "」』）").endswith(tuple(_DENSE_SENTENCE_ENDS)):
+        return True
     if match.end() < len(text) and not text[match.end()].isspace():
         return False
 
@@ -807,7 +861,7 @@ def chunk_text_with_offsets(
     max_chars: int = MAX_CHARS_PER_CHUNK,
     start_offset: int = 0,
 ) -> list[TextChunk]:
-    matches = list(re.finditer(r"\S+", text))
+    matches = _chunk_tokens(text, max_chars)
     if not matches:
         return []
 
@@ -2125,12 +2179,16 @@ def piper_model_path(voice_code: str) -> Path:
 
 
 def piper_language_of_code(voice_code: str) -> str:
-    """Extract the ISO language ('hu', 'en', 'fr'...) from a Piper voice code.
+    """Extract the app language ('hu', 'en', 'zh-cn'...) from a Piper voice code.
 
     Piper codes look like 'hu_HU-anna-medium' or 'fr_FR-siwis-low'; the language
-    is the segment before the first underscore.
+    is the segment before the first underscore. Languages the app lists with their
+    region (Chinese is 'zh-cn') keep it.
     """
     prefix = voice_code.split("-", 1)[0]
+    regional = prefix.replace("_", "-").lower()
+    if regional in LANGUAGE_NAMES:
+        return regional
     return prefix.split("_", 1)[0].lower()
 
 
@@ -2150,6 +2208,16 @@ def piper_voices_for_language(
     ]
 
 
+def xtts_languages() -> list[str]:
+    """XTTS languages this installation can speak.
+
+    Japanese needs the optional ``cutlet`` package, so it is offered only with it.
+    """
+    return [
+        code for code in XTTS_LANGUAGES if code != "ja" or importlib.util.find_spec("cutlet") is not None
+    ]
+
+
 def engines_supporting_language(
     language: str, piper_options: dict[str, dict[str, str]]
 ) -> list[str]:
@@ -2157,7 +2225,7 @@ def engines_supporting_language(
     engines: list[str] = []
     if language in piper_languages(piper_options):
         engines.append(ENGINE_PIPER)
-    if language in XTTS_LANGUAGES:
+    if language in xtts_languages():
         engines.append(ENGINE_XTTS)
     if language in POCKET_LANGUAGES:
         engines.append(ENGINE_POCKET)
@@ -2166,7 +2234,7 @@ def engines_supporting_language(
 
 def available_languages(piper_options: dict[str, dict[str, str]]) -> list[str]:
     """Union of every language any engine can speak, in display order."""
-    langs = set(XTTS_LANGUAGES) | set(POCKET_LANGUAGES) | piper_languages(piper_options)
+    langs = set(xtts_languages()) | set(POCKET_LANGUAGES) | piper_languages(piper_options)
     ordered = [code for code in LANGUAGE_NAMES if code in langs]
     ordered += sorted(code for code in langs if code not in LANGUAGE_NAMES)
     return ordered
@@ -2218,15 +2286,82 @@ def select_engine(
     return ENGINE_XTTS if has_reference_wav else ENGINE_PIPER
 
 
+_CZECH_DATE = re.compile(r"\b\d{1,2}\.\d{1,2}\.(?:\d{2,4})?")
+_CZECH_PRICE = re.compile(r"([$€£])\s?(\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)?)")
+_CZECH_NUMBER = re.compile(r"\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?!\d)(?:,\d+)?|\d+(?:[.,]\d+)?")
+_CZECH_CURRENCIES = {"$": " dolarů", "€": " eur", "£": " liber"}
+
+
+def expand_czech_numbers(text: str) -> str:
+    """Write numbers out as Czech words; the XTTS tokenizer cannot read Czech digits."""
+    if not re.search(r"\d", text):
+        return text
+    try:
+        from num2words import CONVERTER_CLASSES
+        from num2words import num2words
+    except ImportError as exc:
+        raise RuntimeError(
+            "XTTS v2 needs the num2words package to read numbers in Czech. Please write the "
+            "numbers as words, choose a Piper voice, or install it with: pip install num2words"
+        ) from exc
+    code = "cs" if "cs" in CONVERTER_CLASSES else "cz"  # renamed between num2words releases
+
+    def spoken(match: re.Match[str]) -> str:
+        number = re.sub(r"\s", "", match.group()).replace(",", ".")
+        if len(number) > 15 or re.match(r"0\d", number):  # serial numbers: one digit at a time
+            return " ".join(num2words(int(digit), lang=code) for digit in number if digit.isdigit())
+        return num2words(float(number) if "." in number else int(number), lang=code)
+
+    text = _CZECH_DATE.sub(lambda match: match.group().replace(".", ". ").strip(), text)
+    text = _CZECH_PRICE.sub(r"\2\1", text)
+    text = _CZECH_NUMBER.sub(spoken, text)
+    for symbol, word in _CZECH_CURRENCIES.items():
+        text = text.replace(symbol, word)
+    return text
+
+
+def change_tempo(segment: AudioSegment, speed: float) -> AudioSegment:
+    """Speak ``segment`` faster or slower without changing its pitch (ffmpeg ``atempo``)."""
+    if speed == 1.0 or not segment.raw_data:
+        return segment
+    pcm = ["-f", f"s{segment.sample_width * 8}le", "-ar", str(segment.frame_rate), "-ac", str(segment.channels)]
+    command = [
+        imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", *pcm, "-i", "pipe:0",
+        "-filter:a", f"atempo={speed}", *pcm, "pipe:1",
+    ]
+    result = subprocess.run(command, input=segment.raw_data, capture_output=True, check=False)
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(
+            f"The speech speed could not be changed to {speed:g}x. Please try again at 1.0x. (Details: {detail})"
+        )
+    return AudioSegment(
+        data=result.stdout,
+        sample_width=segment.sample_width,
+        frame_rate=segment.frame_rate,
+        channels=segment.channels,
+    )
+
+
+# XTTS accepts about 400 tokens at a time; a dense script reaches that well before
+# MAX_CHARS_PER_CHUNK, so its chunks are spoken in smaller parts.
+XTTS_PART_CHARS = {"zh-cn": 80, "ja": 70}
+
+
 class XTTSService:
     def __init__(self, log: Callable[[str], None]) -> None:
         self._log = log
+        # Read aloud and file generation can overlap; the model serves one at a time.
+        self._lock = threading.RLock()
         self._tts = None
         self._sample_rate = 24000
 
     def ensure_loaded(self) -> None:
-        if self._tts is not None:
-            return
+        with self._lock:
+            if self._tts is None:
+                self._load()
+
+    def _load(self) -> None:
         self._log("Loading XTTS v2 model. First load can take a while.")
         try:
             import torch
@@ -2260,29 +2395,64 @@ class XTTSService:
         patched_load._coqui_xtts_patched = True
         torch_module.load = patched_load
 
+    def _check_request(self, request: SynthesisRequest) -> None:
+        if request.language in XTTS_LANGUAGES and request.language not in xtts_languages():
+            raise RuntimeError(
+                "XTTS v2 needs an extra package to read Japanese. You can install it with: "
+                "pip install cutlet unidic-lite — then restart the app."
+            )
+        speakers = getattr(self._tts, "speakers", None)
+        speaker = request.speaker_name or DEFAULT_SPEAKER
+        if not request.speaker_wav and isinstance(speakers, list) and speaker not in speakers:
+            raise RuntimeError(
+                f"XTTS v2 has no built-in speaker called '{speaker}'. Please choose a name from the "
+                f"speaker list, such as {DEFAULT_SPEAKER}, or pick a reference clip to clone a voice."
+            )
+
+    def _speak(self, text: str, request: SynthesisRequest) -> np.ndarray:
+        """Synthesize one piece of text; the caller holds the lock."""
+        if request.speed == 1.0:
+            voice = (
+                {"speaker_wav": request.speaker_wav}
+                if request.speaker_wav
+                else {"speaker": request.speaker_name or DEFAULT_SPEAKER}
+            )
+            wav = self._tts.tts(text=text, language=request.language, split_sentences=True, **voice)
+        else:
+            # TTS.api accepts `speed` but never passes it on; the synthesizer does.
+            wav = self._tts.synthesizer.tts(
+                text=text,
+                speaker_name=None if request.speaker_wav else request.speaker_name or DEFAULT_SPEAKER,
+                language_name=request.language,
+                speaker_wav=request.speaker_wav or None,
+                split_sentences=True,
+                speed=request.speed,
+            )
+        return np.asarray(wav, dtype=np.float32)
+
     def iter_segments(self, request: SynthesisRequest, start_offset: int = 0):
-        self.ensure_loaded()
-        AudioSegment.converter = imageio_ffmpeg.get_ffmpeg_exe()
         chunks = chunk_text_with_offsets(request.text, start_offset=start_offset)
         if not chunks:
             raise ValueError("Text is empty after cleanup.")
+        with self._lock:
+            self.ensure_loaded()
+            self._check_request(request)
+        AudioSegment.converter = imageio_ffmpeg.get_ffmpeg_exe()
 
         self._log(f"Prepared {len(chunks)} chunk(s) for synthesis.")
-
-        kwargs = {"language": request.language}
-        if request.speed != 1.0:
-            kwargs["speed"] = request.speed
         if request.speaker_wav:
-            kwargs["speaker_wav"] = request.speaker_wav
             self._log("Voice source: reference WAV")
         else:
-            kwargs["speaker"] = request.speaker_name or DEFAULT_SPEAKER
-            self._log(f"Voice source: built-in speaker '{kwargs['speaker']}'")
+            self._log(f"Voice source: built-in speaker '{request.speaker_name or DEFAULT_SPEAKER}'")
 
+        part_chars = XTTS_PART_CHARS.get(request.language, MAX_CHARS_PER_CHUNK)
         for index, chunk in enumerate(chunks, start=1):
             self._log(f"Synthesizing chunk {index}/{len(chunks)}")
-            wav = self._tts.tts(text=chunk.text, split_sentences=True, **kwargs)
-            array = np.asarray(wav, dtype=np.float32)
+            text = expand_czech_numbers(chunk.text) if request.language == "cs" else chunk.text
+            with self._lock:
+                array = np.concatenate(
+                    [self._speak(part.text, request) for part in chunk_text_with_offsets(text, part_chars)]
+                )
             pcm = np.int16(np.clip(array, -1.0, 1.0) * 32767).tobytes()
             segment = AudioSegment(
                 data=pcm,
@@ -2310,8 +2480,13 @@ class PiperService:
     def __init__(self, log: Callable[[str], None]) -> None:
         self._log = log
         self._voices: dict[str, object] = {}
+        self._lock = threading.RLock()
 
     def ensure_loaded(self, voice_code: str):
+        with self._lock:
+            return self._load(voice_code)
+
+    def _load(self, voice_code: str):
         voice = self._voices.get(voice_code)
         if voice is not None:
             return voice
@@ -2337,11 +2512,11 @@ class PiperService:
 
     def iter_segments(self, request: SynthesisRequest, start_offset: int = 0):
         voice_code = request.piper_voice_code
-        voice = self.ensure_loaded(voice_code)
-        AudioSegment.converter = imageio_ffmpeg.get_ffmpeg_exe()
         chunks = chunk_text_with_offsets(request.text, start_offset=start_offset)
         if not chunks:
             raise ValueError("Text is empty after cleanup.")
+        voice = self.ensure_loaded(voice_code)
+        AudioSegment.converter = imageio_ffmpeg.get_ffmpeg_exe()
 
         self._log(f"Prepared {len(chunks)} chunk(s) for synthesis.")
         self._log(f"Voice source: Piper '{voice_code}'")
@@ -2354,7 +2529,9 @@ class PiperService:
             syn_config = None
             if request.speed != 1.0:
                 syn_config = SynthesisConfig(length_scale=1.0 / request.speed)
-            for audio_chunk in voice.synthesize(chunk.text, syn_config=syn_config):
+            with self._lock:
+                audio_chunks = list(voice.synthesize(chunk.text, syn_config=syn_config))
+            for audio_chunk in audio_chunks:
                 segment += AudioSegment(
                     data=audio_chunk.audio_int16_bytes,
                     sample_width=audio_chunk.sample_width,
@@ -2384,6 +2561,8 @@ class PocketTTSService:
         self._loaded_language = None
         self._voice_states: dict = {}
         self._sample_rate = 24000
+        # One model holds one language, so a second job may only switch it between chunks.
+        self._lock = threading.RLock()
 
     def _resolve_language(self, lang_code: str) -> str:
         resolved = POCKET_LANG_MAP.get(lang_code)
@@ -2424,7 +2603,10 @@ class PocketTTSService:
         return POCKET_VOICE_DIR / f"{safe}.safetensors"
 
     def ensure_loaded(self, lang_code: str = "en") -> None:
-        lang = self._resolve_language(lang_code)
+        with self._lock:
+            self._load(self._resolve_language(lang_code))
+
+    def _load(self, lang: str) -> None:
         if self._model is not None and self._loaded_language == lang:
             return
         if self._model is not None:
@@ -2479,31 +2661,38 @@ class PocketTTSService:
         return state
 
     def iter_segments(self, request: SynthesisRequest, start_offset: int = 0):
-        self.ensure_loaded(request.language)
-        AudioSegment.converter = imageio_ffmpeg.get_ffmpeg_exe()
         chunks = chunk_text_with_offsets(request.text, start_offset=start_offset)
         if not chunks:
             raise ValueError("Text is empty after cleanup.")
+        AudioSegment.converter = imageio_ffmpeg.get_ffmpeg_exe()
         if request.speaker_wav:
             voice_source = request.speaker_wav
         else:
             voice_source = request.speaker_name or POCKET_DEFAULT_VOICE
-        voice_state = self._get_voice_state(voice_source)
+        with self._lock:
+            self.ensure_loaded(request.language)
+            language = self._loaded_language
+            voice_state = self._get_voice_state(voice_source)
         self._log(f"Prepared {len(chunks)} chunk(s) for synthesis.")
         for index, chunk in enumerate(chunks, start=1):
             self._log(f"Synthesizing chunk {index}/{len(chunks)}")
-            audio_tensor = self._model.generate_audio(
-                voice_state, chunk.text, copy_state=True
-            )
+            with self._lock:
+                if self._loaded_language != language:  # another job switched the model
+                    self._load(language)
+                    voice_state = self._get_voice_state(voice_source)
+                audio_tensor = self._model.generate_audio(
+                    voice_state, chunk.text, copy_state=True
+                )
+                sample_rate = self._sample_rate
             array = audio_tensor.cpu().numpy()
             pcm = np.int16(np.clip(array, -1.0, 1.0) * 32767).tobytes()
             segment = AudioSegment(
                 data=pcm,
                 sample_width=2,
-                frame_rate=self._sample_rate,
+                frame_rate=sample_rate,
                 channels=1,
             )
-            yield chunk, segment
+            yield chunk, change_tempo(segment, request.speed)
 
     def synthesize(self, request: SynthesisRequest) -> Path:
         chunks = list(self.iter_segments(request))
