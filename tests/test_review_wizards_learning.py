@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 from types import ModuleType
 from types import SimpleNamespace
 
@@ -199,7 +200,9 @@ def test_closing_while_generating_does_not_wait_or_touch_the_editor(learning):
     wizard = learning.open_wizard()
     wizard._generate()
     learning.run_until(lambda: learning.calls)
+    started = time.monotonic()
     wizard._on_close()
+    assert time.monotonic() - started < 0.9
     assert wizard.worker.is_alive() and not wizard.window.winfo_exists()
     learning.gate.set()
     learning.run_until(lambda: not wizard.worker.is_alive())
