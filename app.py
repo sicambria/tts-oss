@@ -3076,14 +3076,15 @@ class DocumentToAudioWizard:
     MP3_PRESETS = MP3_QUALITY_PRESETS
     OGG_PRESETS = OGG_QUALITY_PRESETS
     MAX_MERGE_CHUNKS = MAX_MERGE_CHUNKS
+    STOPPED_MESSAGE = "Stopped."
+    NO_TEXT_MESSAGE = "no readable text found (scanned pages need text recognition first)"
 
     def __init__(self, app: "App") -> None:
         self.app = app
         self.window = Toplevel(app.root)
         self.window.transient(app.root)
         self.window.title("Document to Audio Converter")
-        self.window.geometry("1040x900")
-        self.window.minsize(940, 780)
+        self.window.geometry("1040x840")
 
         self.documents: list[Path] = []
         self.doc_status: dict[Path, str] = {}
@@ -3093,15 +3094,21 @@ class DocumentToAudioWizard:
         self._total_chunks: int = 0
 
         self.worker: threading.Thread | None = None
+        self._processing = False
+        self._failed_documents: dict[Path, str] = {}
         self.pause_event = threading.Event()
         self.pause_event.set()
         self.stop_event = threading.Event()
 
-        self.output_format = StringVar(value="MP3")
-        default_quality = str(DEFAULT_AUDIO_SETTINGS["mp3_quality"])
-        self.quality_preset = StringVar(value=default_quality)
+        settings = getattr(app, "settings", {})
+        saved_format = str(settings.get("audio", {}).get("default_format", "MP3"))
+        self.output_format = StringVar(
+            value=saved_format if saved_format in SUPPORTED_OUTPUT_FORMATS.values() else "MP3"
+        )
+        self.quality_preset = StringVar(value=self._saved_quality(self.output_format.get()))
         self.merge_files = BooleanVar(value=False)
-        self.output_folder = StringVar(value=str(get_default_music_folder().resolve()))
+        saved_folder = str(settings.get("paths", {}).get("output_folder") or get_default_music_folder())
+        self.output_folder = StringVar(value=str(Path(saved_folder).expanduser().resolve()))
         self.split_chapters = BooleanVar(value=False)
         self.repeat_sentences = BooleanVar(value=False)
         self.chapter_level = StringVar(value="all")
@@ -3111,7 +3118,7 @@ class DocumentToAudioWizard:
         self.from_page = StringVar(value="")
         self.to_page = StringVar(value="")
         self.page_range_error = StringVar(value="")
-        document_settings = getattr(app, "settings", {}).get("document_conversion", {})
+        document_settings = settings.get("document_conversion", {})
         self.skip_page_range_conversion_warning = BooleanVar(
             value=bool(document_settings.get("skip_page_range_conversion_warning", False))
         )
@@ -3134,7 +3141,6 @@ class DocumentToAudioWizard:
         self.action_icons = {
             name: make_playback_icon(self.window, kind)
             for name, kind in {
-                "start": "start",
                 "pause": "pause",
                 "stop": "stop",
                 "close": "close",
@@ -3149,6 +3155,8 @@ class DocumentToAudioWizard:
 
         self._build_ui()
         self._on_split_chapters_toggled()
+        self._on_format_changed()
+        self._on_wizard_speed_changed()
         self.output_format.trace_add("write", self._on_format_changed)
         self.from_page.trace_add("write", self._on_page_range_changed)
         self.to_page.trace_add("write", self._on_page_range_changed)
@@ -3156,8 +3164,19 @@ class DocumentToAudioWizard:
         self.wizard_engine.trace_add("write", self._on_wizard_engine_changed)
         self.wizard_speaker_wav.trace_add("write", self._on_wizard_engine_changed)
         self._on_wizard_engine_changed()
+        self._set_buttons_state(processing=False)
         self._on_page_range_changed()
         self.window.protocol("WM_DELETE_WINDOW", self._on_close)
+        _bind_escape(self.window, self._on_close)
+
+    def _saved_quality(self, output_format: str) -> str:
+        """The quality chosen in Settings for this format, or its default."""
+        audio = getattr(self.app, "settings", {}).get("audio", {})
+        if output_format == "WAV":
+            return "Lossless (no quality setting)"
+        key, presets = ("ogg_quality", self.OGG_PRESETS) if output_format == "OGG" else ("mp3_quality", self.MP3_PRESETS)
+        saved = str(audio.get(key, ""))
+        return saved if saved in presets else str(DEFAULT_AUDIO_SETTINGS[key])
 
     def _build_ui(self) -> None:  # pragma: no cover
         frame = ttk.Frame(self.window, padding=12)
@@ -3167,15 +3186,14 @@ class DocumentToAudioWizard:
         header.pack(fill="x", pady=(0, 8))
         header.columnconfigure(0, weight=1)
 
-        ttk.Label(header, text="Document to Audio Converter", font=(FONT_BODY, 14, "bold")).grid(
+        ttk.Label(header, text="Documents to audio", style="Header.TLabel").grid(
             row=0, column=0, sticky="w"
         )
 
         header_actions = ttk.Frame(header)
         header_actions.grid(row=0, column=1, sticky="e")
         self.start_button = ttk.Button(
-            header_actions, text="Start", image=self.action_icons["start"], compound="left",
-            style="Accent.TButton", command=self._start_processing
+            header_actions, text="Start", style="Accent.TButton", command=self._start_processing
         )
         self.start_button.pack(side="left")
         self.pause_button = ttk.Button(
@@ -3183,9 +3201,10 @@ class DocumentToAudioWizard:
             compound="left", command=self._toggle_pause
         )
         self.pause_button.pack(side="left", padx=(8, 0))
-        ttk.Button(header_actions, text="Stop", image=self.action_icons["stop"], compound="left", command=self._stop_processing).pack(
-            side="left", padx=(8, 0)
+        self.stop_button = ttk.Button(
+            header_actions, text="Stop", image=self.action_icons["stop"], compound="left", command=self._stop_processing
         )
+        self.stop_button.pack(side="left", padx=(8, 0))
         ttk.Button(header_actions, text="Close", image=self.action_icons["close"], compound="left", command=self._on_close).pack(
             side="left", padx=(8, 0)
         )
@@ -3199,15 +3218,16 @@ class DocumentToAudioWizard:
         docs_frame = ttk.LabelFrame(frame, text="Documents", padding=10)
         docs_frame.pack(fill="both", expand=True)
         docs_frame.columnconfigure(0, weight=1)
+        docs_frame.rowconfigure(1, weight=1)
 
         doc_actions = ttk.Frame(docs_frame)
         doc_actions.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
-        ttk.Button(doc_actions, text="Add Documents", image=self.action_icons["add"], compound="left", command=self._add_documents).pack(side="left")
-        ttk.Button(doc_actions, text="Remove Selected", image=self.action_icons["remove"], compound="left", command=self._remove_selected).pack(side="left", padx=(8, 0))
-        ttk.Button(doc_actions, text="Clear All", image=self.action_icons["clear"], compound="left", command=self._clear_all).pack(side="right")
+        ttk.Button(doc_actions, text="Add documents", image=self.action_icons["add"], compound="left", command=self._add_documents).pack(side="left")
+        ttk.Button(doc_actions, text="Remove selected", image=self.action_icons["remove"], compound="left", command=self._remove_selected).pack(side="left", padx=(8, 0))
+        ttk.Button(doc_actions, text="Clear all", image=self.action_icons["clear"], compound="left", command=self._clear_all).pack(side="right")
 
         columns = ("filename", "format", "size", "status")
-        self.tree = ttk.Treeview(docs_frame, columns=columns, show="headings", height=8)
+        self.tree = ttk.Treeview(docs_frame, columns=columns, show="headings", height=3)
         self.tree.heading("filename", text="Filename")
         self.tree.heading("format", text="Format")
         self.tree.heading("size", text="Size")
@@ -3222,8 +3242,8 @@ class DocumentToAudioWizard:
         scrollbar.grid(row=1, column=1, sticky="ns")
         self.tree.configure(yscrollcommand=scrollbar.set)
 
-        settings_frame = ttk.LabelFrame(bottom, text="Output Settings", padding=10)
-        settings_frame.pack(fill="x", pady=(10, 0))
+        settings_frame = ttk.LabelFrame(bottom, text="Output settings", padding=10)
+        settings_frame.pack(fill="x", pady=(8, 0))
         settings_frame.columnconfigure(1, weight=1)
         settings_frame.columnconfigure(3, weight=1)
         settings_frame.columnconfigure(5, weight=1)
@@ -3258,7 +3278,6 @@ class DocumentToAudioWizard:
             width=10,
         )
         self.format_box.grid(row=0, column=5, sticky="w", pady=4)
-        self.format_box.set("MP3")
 
         # Adaptive voice control: Piper voice list, Pocket voice list, or XTTS
         # speaker name — whichever the resolved engine uses.
@@ -3336,20 +3355,19 @@ class DocumentToAudioWizard:
         )
         self.wizard_speed_slider.grid(row=3, column=1, columnspan=5, sticky="ew", pady=4)
 
+        # One shared row for the reading options leaves the height to the document list.
+        split_row = ttk.Frame(settings_frame)
+        split_row.grid(row=4, column=0, columnspan=6, sticky="ew", pady=4)
         ttk.Checkbutton(
-            settings_frame,
+            split_row,
             text="Merge all documents into one audio file",
             variable=self.merge_files,
-        ).grid(row=4, column=0, columnspan=6, sticky="w", pady=(6, 4))
-
+        ).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(
-            settings_frame,
+            split_row,
             text="Repeat each sentence",
             variable=self.repeat_sentences,
-        ).grid(row=5, column=0, columnspan=6, sticky="w", pady=(2, 4))
-
-        split_row = ttk.Frame(settings_frame)
-        split_row.grid(row=6, column=0, columnspan=6, sticky="ew", pady=(6, 4))
+        ).pack(side="left", padx=(0, 16))
         self.split_chapters_check = ttk.Checkbutton(
             split_row,
             text="Split by chapter (experimental)",
@@ -3367,17 +3385,17 @@ class DocumentToAudioWizard:
         )
         self.chapter_level_box.pack(side="left")
 
-        ttk.Label(settings_frame, text="Output Folder").grid(row=7, column=0, sticky="w", pady=4)
+        ttk.Label(settings_frame, text="Output folder").grid(row=5, column=0, sticky="w", pady=4)
         ttk.Entry(settings_frame, textvariable=self.output_folder).grid(
-            row=7, column=1, columnspan=4, sticky="ew", pady=4
+            row=5, column=1, columnspan=4, sticky="ew", pady=4
         )
-        ttk.Button(settings_frame, text="Browse...", image=self.action_icons["folder"], compound="left", command=self._pick_output_folder).grid(
-            row=7, column=5, sticky="e", pady=4, padx=(8, 0)
+        ttk.Button(settings_frame, text="Browse", image=self.action_icons["folder"], compound="left", command=self._pick_output_folder).grid(
+            row=5, column=5, sticky="e", pady=4, padx=(8, 0)
         )
 
-        ttk.Label(settings_frame, text="Pages (all formats)").grid(row=8, column=0, sticky="w", pady=4)
+        ttk.Label(settings_frame, text="Pages (all formats)").grid(row=6, column=0, sticky="w", pady=4)
         page_row = ttk.Frame(settings_frame)
-        page_row.grid(row=8, column=1, columnspan=5, sticky="w", pady=4)
+        page_row.grid(row=6, column=1, columnspan=5, sticky="w", pady=4)
         ttk.Label(page_row, text="From:").pack(side="left")
         self.from_page_entry = ttk.Entry(page_row, textvariable=self.from_page, width=6)
         self.from_page_entry.pack(side="left", padx=(4, 12))
@@ -3392,7 +3410,7 @@ class DocumentToAudioWizard:
         ).pack(side="left", padx=(12, 0))
 
         progress_frame = ttk.LabelFrame(bottom, text="Progress", padding=10)
-        progress_frame.pack(fill="x", pady=(10, 0))
+        progress_frame.pack(fill="x", pady=(8, 0))
         progress_frame.columnconfigure(0, weight=1)
 
         ttk.Label(progress_frame, textvariable=self.phase_text, style="Hint.TLabel").grid(
@@ -3413,7 +3431,16 @@ class DocumentToAudioWizard:
         self.file_bar = ttk.Progressbar(progress_frame, orient="horizontal", mode="determinate", maximum=100)
         self.file_bar.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(2, 0))
 
+        # Ask the layout itself how much room it needs, so larger fonts still fit.
+        self.window.update_idletasks()
+        self.window.minsize(
+            min(max(940, frame.winfo_reqwidth()), self.window.winfo_screenwidth()),
+            min(frame.winfo_reqheight(), self.window.winfo_screenheight() - 60),
+        )
+
     def _on_wizard_speed_changed(self, *args) -> None:
+        if not hasattr(self, "wizard_speed_label"):
+            return
         speed_val = round(self.wizard_speed.get(), 1)
         self.wizard_speed_label.configure(text=f"Speed: {speed_val:.1f}x")
 
@@ -3464,8 +3491,7 @@ class DocumentToAudioWizard:
         start_button = getattr(self, "start_button", None)
         if start_button is None:
             return
-        processing = self.worker is not None and self.worker.is_alive()
-        can_start = bool(self.documents) and not self._page_field_errors() and not processing
+        can_start = bool(self.documents) and not self._page_field_errors() and not self._processing
         start_button.configure(state="normal" if can_start else "disabled")
 
     def _parse_page_range(self) -> tuple[int | None, int | None]:
@@ -3586,37 +3612,34 @@ class DocumentToAudioWizard:
                 widget.grid_remove()
 
     def _on_format_changed(self, *_args) -> None:
+        if not hasattr(self, "quality_box"):
+            return
         fmt = self.output_format.get()
-        current_quality = self.quality_preset.get()
-        if fmt == "OGG":
-            presets = list(self.OGG_PRESETS.keys())
-            if current_quality not in presets:
-                self.quality_preset.set(presets[0])
-            self.quality_box.configure(values=presets, state="readonly")
-        elif fmt == "WAV":
-            self.quality_box.configure(values=["Lossless (no quality setting)"], state="disabled")
-            self.quality_preset.set("Lossless (no quality setting)")
+        if fmt == "WAV":
+            presets = [self._saved_quality(fmt)]
         else:
-            presets = list(self.MP3_PRESETS.keys())
-            if current_quality not in presets:
-                self.quality_preset.set(presets[0])
-            self.quality_box.configure(values=presets, state="readonly")
+            presets = list(self.OGG_PRESETS if fmt == "OGG" else self.MP3_PRESETS)
+        if self.quality_preset.get() not in presets:
+            self.quality_preset.set(self._saved_quality(fmt))
+        self.quality_box.configure(values=presets, state="disabled" if fmt == "WAV" else "readonly")
 
     def _on_split_chapters_toggled(self) -> None:
         enabled = self.split_chapters.get()
         if hasattr(self, "chapter_level_box"):
             self.chapter_level_box.configure(state="readonly" if enabled else "disabled")
-        if not hasattr(self, "start_button") or not hasattr(self, "tree"):
+        # A running job works from its own snapshot; the new choice applies to the next one.
+        if self._processing or not self.extracted_texts:
             return
-        if self.extracted_texts:
-            self.extracted_texts.clear()
-            self.chunk_counts.clear()
-            self._chapter_entries.clear()
-            self._total_chunks = 0
-            for doc_path in self.documents:
-                self._update_doc_status(doc_path, "Ready — needs re-extraction")
-            self.start_button.configure(state="disabled")
-            self.app.enqueue_log("Chapter split setting changed — re-extraction required.")
+        for doc_path in self.documents:
+            self._update_doc_status(doc_path, "Ready")
+        self._reset_results()
+
+    def _reset_results(self) -> None:
+        self.extracted_texts.clear()
+        self.chunk_counts.clear()
+        self._chapter_entries.clear()
+        self._failed_documents.clear()
+        self._total_chunks = 0
 
     def _add_documents(self) -> None:
         formats = " ".join(f"*{ext}" for ext in DocumentExtractor.SUPPORTED)
@@ -3673,27 +3696,30 @@ class DocumentToAudioWizard:
         if folder:
             self.output_folder.set(folder)
 
-    def _validate_output_folder(self, folder: Path) -> bool:
-        if folder.exists():
-            if folder.is_dir():
-                return True
-            show_error(self.window, "Invalid output folder", f"'{folder}' exists and is not a directory.")
-            return False
-        # Folder doesn't exist - check if parent is writable
-        parent = folder.parent
-        if parent.exists() and parent.is_dir() and os.access(parent, os.W_OK):
-            return True
-        # Try to create parent directories
-        try:
-            parent.mkdir(parents=True, exist_ok=True)
-            return True
-        except OSError:
-            pass
-        # Offer to browse for a different folder
-        if ask_yes_no(self.window, "Output folder not writable", f"Cannot write to '{folder}'. Choose a different folder?"):
+    def _prepare_output_folder(self) -> Path | None:
+        """Create the chosen output folder, offering another choice if it cannot be used."""
+        while True:
+            raw_folder = self.output_folder.get().strip()
+            if not raw_folder:
+                show_error(self.window, "Output folder needed", "Please choose a folder for the finished audio.")
+                return None
+            folder = Path(raw_folder).expanduser()
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                usable = os.access(folder, os.W_OK)
+            except OSError:
+                usable = False
+            if usable:
+                return folder
+            if not ask_yes_no(
+                self.window,
+                "Output folder not writable",
+                f"Audio cannot be saved in '{folder}'. Would you like to choose a different folder?",
+            ):
+                return None
             self._pick_output_folder()
-            return self._validate_output_folder(Path(self.output_folder.get()))
-        return False
+            if self.output_folder.get().strip() == raw_folder:
+                return None
 
     def _pick_wizard_reference_wav(self) -> None:
         path = ask_open_file_top(
@@ -3723,14 +3749,16 @@ class DocumentToAudioWizard:
         self._update_start_button_state()
 
     def _set_buttons_state(self, processing: bool) -> None:
-        if processing:
-            self.start_button.configure(state="disabled")
-        else:
-            self._update_start_button_state()
+        self._processing = processing
+        self._update_start_button_state()
+        for name in ("pause_button", "stop_button"):
+            button = getattr(self, name, None)
+            if button is not None:
+                button.configure(state="normal" if processing else "disabled")
         self.pause_button_text.set("Pause")
 
     def _start_processing(self) -> None:
-        if self.worker and self.worker.is_alive():
+        if self._processing:
             return
         if not self.documents:
             show_info(self.window, "No documents", "Add at least one document first.")
@@ -3741,7 +3769,9 @@ class DocumentToAudioWizard:
             show_error(self.window, "Invalid page range", page_range_error)
             return
 
-        output_folder = Path(self.output_folder.get())
+        output_folder = self._prepare_output_folder()
+        if output_folder is None:
+            return
         from_page, to_page = self._parse_page_range()
         run = DocumentConversionRun(
             documents=tuple(self.documents), output_folder=output_folder, from_page=from_page, to_page=to_page,
@@ -3766,14 +3796,14 @@ class DocumentToAudioWizard:
                 "skip_page_range_conversion_warning"
             ] = self.skip_page_range_conversion_warning.get()
             save_app_settings(self.app.settings)
-        if not self._validate_output_folder(output_folder):
+        resolved_engine = select_engine(
+            run.engine, run.language, bool(run.speaker_wav.strip()), self.app.piper_voice_options
+        )
+        if resolved_engine == ENGINE_XTTS and not self.app.ensure_xtts_license_acceptance():
             return
-        output_folder.mkdir(parents=True, exist_ok=True)
 
         self.doc_status = {p: "Queued" for p in self.documents}
-        self.extracted_texts.clear()
-        self.chunk_counts.clear()
-        self._chapter_entries.clear()
+        self._reset_results()
         self._refresh_tree()
 
         self._set_buttons_state(processing=True)
@@ -3786,20 +3816,25 @@ class DocumentToAudioWizard:
     def _run_processing(self, run: DocumentConversionRun) -> None:
         try:
             self._do_extraction(run)
+            if not self.stop_event.is_set():
+                self._do_preparation(run)
             if self.stop_event.is_set():
-                return self._finish("Stopped.")
-
-            self._do_preparation(run)
-            if self.stop_event.is_set():
-                return self._finish("Stopped.")
-
-            if run.merge_files:
-                self._do_synthesis_merged(run)
+                finished = False
+            elif run.merge_files:
+                finished = self._do_synthesis_merged(run)
             else:
-                self._do_synthesis_per_file(run)
-        except Exception as exc:
+                finished = self._do_synthesis_per_file(run)
+        except Exception as exc:  # engines and parsers raise their own types; report, never hang
             self.app.enqueue_log(f"Document wizard error: {exc}")
-            self.window.after(0, lambda e=str(exc): self._finish(f"Error: {e}"))
+            self._finish(f"Error: {exc}")
+            return
+        if not finished:
+            self._finish(self.STOPPED_MESSAGE)
+
+    def _record_failure(self, doc_path: Path, reason: str) -> None:
+        self._failed_documents.setdefault(doc_path, reason)
+        self.app.enqueue_log(f"{doc_path.name} could not be converted: {reason}")
+        _call_in_window(self.window, lambda: self._update_doc_status(doc_path, f"Failed: {reason}"))
 
     def _do_extraction(self, run: DocumentConversionRun | None = None) -> None:
         if run is None:
@@ -3812,15 +3847,15 @@ class DocumentToAudioWizard:
         for i, doc_path in enumerate(docs):
             if self.stop_event.is_set():
                 return
-            self.window.after(0, lambda p=doc_path, s="Extracting...": self._update_doc_status(p, s))
-            self.window.after(
-                0,
+            _call_in_window(self.window, lambda p=doc_path, s="Extracting...": self._update_doc_status(p, s))
+            _call_in_window(
+                self.window,
                 lambda cur=i + 1, tot=total: self.phase_text.set(
                     f"Extracting text ({cur}/{tot})..."
                 ),
             )
-            self.window.after(
-                0,
+            _call_in_window(
+                self.window,
                 lambda cur=i + 1, tot=total: self._set_overall(
                     round(cur / tot * 100) if tot > 0 else 0,
                     f"Extracting ({cur}/{tot})",
@@ -3851,20 +3886,20 @@ class DocumentToAudioWizard:
                         self.extracted_texts[entry] = entry.content
                     self._chapter_entries[doc_path] = entries
 
-                    if entries:
-                        titles = [
-                            f"{e.title[:40] if e.title else f'Ch{e.index+1}'}"
-                            for e in entries
-                        ]
-                        status = f"{len(entries)} chapters: {', '.join(titles)}"
-                    else:
-                        status = "No chapters found"
-                    self.window.after(
-                        0,
+                    if not entries:
+                        self._record_failure(doc_path, self.NO_TEXT_MESSAGE)
+                        continue
+                    titles = [e.title[:40] if e.title else f"Ch{e.index + 1}" for e in entries]
+                    status = f"{len(entries)} chapters: {', '.join(titles)}"
+                    _call_in_window(
+                        self.window,
                         lambda p=doc_path, s=status: self._update_doc_status(p, s),
                     )
                 else:
                     text = DocumentExtractor.extract_text(doc_path, from_page=from_page, to_page=to_page)
+                    if not text.strip():
+                        self._record_failure(doc_path, self.NO_TEXT_MESSAGE)
+                        continue
                     entry = ChapterEntry(
                         source_path=doc_path,
                         index=0,
@@ -3875,25 +3910,22 @@ class DocumentToAudioWizard:
                     self.extracted_texts[entry] = text
                     self._chapter_entries[doc_path] = [entry]
                     word_count = len(text.split())
-                    self.window.after(
-                        0,
+                    _call_in_window(
+                        self.window,
                         lambda p=doc_path, wc=word_count: self._update_doc_status(
                             p, f"Extracted ({wc:,} words)"
                         ),
                     )
-            except Exception as exc:
-                self.window.after(
-                    0,
-                    lambda p=doc_path, e=str(exc): self._update_doc_status(p, f"Failed: {e}"),
-                )
+            except Exception as exc:  # one unreadable document must not end the batch
+                self._record_failure(doc_path, str(exc))
 
     def _do_preparation(self, run: DocumentConversionRun | None = None) -> None:
         entries = list(self.extracted_texts.keys())
         if not entries:
-            raise RuntimeError("No documents could be extracted.")
+            raise RuntimeError("No readable text was found in these documents.")
 
-        self.window.after(0, lambda: self.phase_text.set("Preparing text chunks..."))
-        self.window.after(0, lambda: self._set_overall(0, "Preparing..."))
+        _call_in_window(self.window, lambda: self.phase_text.set("Preparing text chunks..."))
+        _call_in_window(self.window, lambda: self._set_overall(0, "Preparing..."))
 
         self.chunk_counts: dict[ChapterEntry, int] = {}
         total_chunks = 0
@@ -3909,8 +3941,8 @@ class DocumentToAudioWizard:
             )
             self.chunk_counts[entry] = max(count, 1)
             total_chunks += self.chunk_counts[entry]
-            self.window.after(
-                0,
+            _call_in_window(
+                self.window,
                 lambda cur=i + 1, tot=len(entries): self._set_overall(
                     round(cur / tot * 10),
                     f"Preparing ({cur}/{tot})",
@@ -3944,7 +3976,8 @@ class DocumentToAudioWizard:
             speed=speed,
         )
 
-    def _do_synthesis_per_file(self, run: DocumentConversionRun | Path) -> None:
+    def _do_synthesis_per_file(self, run: DocumentConversionRun | Path) -> bool:
+        """Convert every document; returns False when the job was stopped early."""
         entries = list(self.extracted_texts.keys())
         if not entries:
             raise RuntimeError("No documents with valid extracted text.")
@@ -3955,66 +3988,88 @@ class DocumentToAudioWizard:
         suffix = f".{(self.output_format.get() if legacy_output_folder else run.output_format).lower()}"
         split_active = self.split_chapters.get() if legacy_output_folder else run.split_chapters
         seen_docs: set[Path] = set()
+        written: set[Path] = set()
 
         for i, entry in enumerate(entries):
             if self.stop_event.is_set():
-                return
+                return False
 
             source_path = entry.source_path
             if split_active and source_path not in seen_docs:
                 seen_docs.add(source_path)
-                all_entries = self._chapter_entries.get(source_path, [entry])
-                self.window.after(
-                    0,
+                _call_in_window(
+                    self.window,
                     lambda p=source_path: self._update_doc_status(p, "Synthesizing..."),
                 )
 
             if split_active:
                 chapter_label = f"ch {entry.index + 1}/{len(self._chapter_entries.get(source_path, [entry]))}"
-                self.window.after(
-                    0,
+                _call_in_window(
+                    self.window,
                     lambda cur=i + 1, tot=total_entries, lbl=chapter_label: self.phase_text.set(
                         f"Synthesizing {lbl} ({cur}/{tot})..."
                     ),
                 )
             else:
-                self.window.after(
-                    0,
+                _call_in_window(
+                    self.window,
                     lambda cur=i + 1, tot=total_entries: self.phase_text.set(
                         f"Synthesizing document {cur}/{tot}..."
                     ),
                 )
 
-            output_path = self._chapter_output_path(entry, legacy_output_folder or run.output_folder, suffix, split_active)
+            output_path = unique_output_path(
+                self._chapter_output_path(entry, legacy_output_folder or run.output_folder, suffix, split_active),
+                written,
+            )
+            written.add(output_path)
 
             text = self.extracted_texts[entry]
             expected = self.chunk_counts.get(entry, 1)
-            self._synthesize_text(
-                text,
-                output_path,
-                expected_chunks=expected,
-                doc_index=i,
-                total_docs=total_entries,
-                cumul_chunks_start=cumul_chunks,
-                run=None if legacy_output_folder else run,
-            )
+            try:
+                self._synthesize_text(
+                    text,
+                    output_path,
+                    expected_chunks=expected,
+                    doc_index=i,
+                    total_docs=total_entries,
+                    cumul_chunks_start=cumul_chunks,
+                    run=None if legacy_output_folder else run,
+                )
+            except (MissingDependencyError, MissingPiperVoiceError):
+                raise  # would fail the same way for every document
+            except Exception as exc:  # keep going: the other documents may be fine
+                self._record_failure(source_path, str(exc))
             cumul_chunks += expected
 
             if self.stop_event.is_set():
-                self.window.after(0, lambda p=source_path: self._update_doc_status(p, "Stopped"))
-                return
+                _call_in_window(self.window, lambda p=source_path: self._update_doc_status(p, "Stopped"))
+                return False
 
-            done_status = "Done"
-            if split_active:
-                all_entries = self._chapter_entries.get(source_path, [])
-                last_in_doc = (entry.index == all_entries[-1].index) if all_entries else True
-                if not last_in_doc:
-                    continue
-            self.window.after(0, lambda p=source_path, s=done_status: self._update_doc_status(p, s))
+            last_in_doc = i + 1 == total_entries or entries[i + 1].source_path != source_path
+            if last_in_doc and source_path not in self._failed_documents:
+                _call_in_window(self.window, lambda p=source_path: self._update_doc_status(p, "Done"))
 
-        self._finish(None)
+        self._finish_batch({entry.source_path for entry in entries})
+        return True
 
-    def _do_synthesis_merged(self, run: DocumentConversionRun | Path) -> None:
+    def _finish_batch(self, attempted: set[Path]) -> None:
+        """Report honestly how many documents became audio."""
+        failed = len(self._failed_documents)
+        converted = len(attempted - set(self._failed_documents))
+        if not failed:
+            self._finish(None)
+        elif converted:
+            self._finish(
+                None,
+                summary=f"{converted} converted, {failed} could not be converted. "
+                "The Status column explains why; the finished audio is saved.",
+            )
+        else:
+            reason = next(iter(self._failed_documents.values()))
+            self._finish(f"Error: {reason}")
+
+    def _do_synthesis_merged(self, run: DocumentConversionRun | Path) -> bool:
         entries = list(self.extracted_texts.keys())
         if not entries:
             raise RuntimeError("No documents with valid extracted text.")
@@ -4032,16 +4087,17 @@ class DocumentToAudioWizard:
 
         if total_expected > MAX_MERGE_CHUNKS:
             self.app.enqueue_log(f"Merge exceeds {MAX_MERGE_CHUNKS} chunks ({total_expected}). Falling back to per-file output.")
-            self.window.after(0, lambda: show_info(self.window, "Merge too large", f"Merge exceeds {MAX_MERGE_CHUNKS} chunks ({total_expected}). Falling back to per-file output."))
-            self._do_synthesis_per_file(run)
-            return
+            _call_in_window(self.window, lambda: show_info(self.window, "Merge too large", f"Merge exceeds {MAX_MERGE_CHUNKS} chunks ({total_expected}). Falling back to per-file output."))
+            return self._do_synthesis_per_file(run)
 
         timestamp = time.strftime("%Y%m%d_%H%M%S")
         legacy_output_folder = run if isinstance(run, Path) else None
         suffix = f".{(self.output_format.get() if legacy_output_folder else run.output_format).lower()}"
-        output_path = (legacy_output_folder or run.output_folder) / f"merged_{timestamp}{suffix}"
+        output_path = unique_output_path(
+            (legacy_output_folder or run.output_folder) / f"merged_{timestamp}{suffix}"
+        )
 
-        self.window.after(0, lambda: self.phase_text.set("Synthesizing merged output..."))
+        _call_in_window(self.window, lambda: self.phase_text.set("Synthesizing merged output..."))
 
         self._synthesize_text(
             merged_text,
@@ -4053,8 +4109,13 @@ class DocumentToAudioWizard:
             run=None if legacy_output_folder else run,
         )
 
-        if not self.stop_event.is_set():
-            self._finish(None)
+        if self.stop_event.is_set():
+            return False
+        merged_documents = {entry.source_path for entry in entries}
+        for doc_path in merged_documents:
+            _call_in_window(self.window, lambda p=doc_path: self._update_doc_status(p, "Done"))
+        self._finish_batch(merged_documents)
+        return True
 
     def _chapter_output_path(
         self,
@@ -4065,7 +4126,7 @@ class DocumentToAudioWizard:
     ) -> Path:
         if split_active and entry.title:
             safe_title = sanitize_filename(entry.title)[:50]
-            return output_folder / f"{entry.source_path.stem}__{safe_title}{suffix}"
+            return output_folder / f"{entry.source_path.stem}__{entry.index + 1:02d}_{safe_title}{suffix}"
         if split_active:
             return output_folder / f"{entry.source_path.stem}_ch{entry.index + 1:02d}{suffix}"
         return output_folder / f"{entry.source_path.stem}{suffix}"
@@ -4149,16 +4210,16 @@ class DocumentToAudioWizard:
                     if expected_chunks > 0
                     else 0
                 )
-                self.window.after(
-                    0,
+                _call_in_window(
+                    self.window,
                     lambda ov=overall_pct, msg=f"{current}/{total} chunks": self._set_overall(ov, msg),
                 )
-                self.window.after(
-                    0,
+                _call_in_window(
+                    self.window,
                     lambda fp=file_pct, msg=f"Chunk {chunk_count}/{expected_chunks}": self._set_file(fp, msg),
                 )
-                self.window.after(
-                    0,
+                _call_in_window(
+                    self.window,
                     lambda cur=doc_index + 1, tot=total_docs: self.phase_text.set(
                         f"Synthesizing document {cur}/{tot}..."
                     ),
@@ -4175,7 +4236,7 @@ class DocumentToAudioWizard:
         elif output_format == "MP3":
             preset = self.MP3_PRESETS.get(quality, {})
 
-        self.window.after(0, lambda: self.phase_text.set("Exporting audio file..."))
+        _call_in_window(self.window, lambda: self.phase_text.set("Exporting audio file..."))
         export_audio_segment(
             combined,
             output_path,
@@ -4198,15 +4259,16 @@ class DocumentToAudioWizard:
         self.pause_button_text.set("Pause")
 
     def _on_close(self) -> None:
-        if self.worker and self.worker.is_alive():
+        if self._processing:
             if not ask_yes_no(
                 self.window,
                 "Processing in progress",
                 "A conversion job is running. Stop it and close?",
             ):
                 return
+            # The worker notices after its current chunk; its later updates are
+            # skipped once the window is gone, so there is no need to wait here.
             self._stop_processing()
-            self.worker.join(timeout=3)
         self.window.destroy()
 
     def _update_doc_status(self, doc_path: Path, status: str) -> None:
@@ -4226,20 +4288,20 @@ class DocumentToAudioWizard:
         self.file_bar["value"] = value
         self.file_text.set(text)
 
-    def _finish(self, error: str | None) -> None:
+    def _finish(self, error: str | None, *, summary: str | None = None) -> None:
         def apply() -> None:
             self._set_buttons_state(processing=False)
             if error:
                 self.phase_text.set(error)
-                self.overall_text.set("Failed")
+                self.overall_text.set("Stopped" if error == self.STOPPED_MESSAGE else "Failed")
             else:
-                self.phase_text.set("Conversion complete.")
+                self.phase_text.set(summary or "Conversion complete.")
                 self.overall_bar["value"] = 100
-                self.overall_text.set("Done")
+                self.overall_text.set("Finished with problems" if summary else "Done")
                 self.file_bar["value"] = 100
                 self.file_text.set("")
-                self.app.enqueue_log("Document conversion complete.")
-        self.window.after(0, apply)
+                self.app.enqueue_log(summary or "Document conversion complete.")
+        _call_in_window(self.window, apply)
 
     def _rebuild_styles(self) -> None:
         """Refresh wizard styles after theme change."""
