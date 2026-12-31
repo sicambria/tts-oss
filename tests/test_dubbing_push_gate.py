@@ -267,7 +267,8 @@ def test_lang_label_code_edges():
     assert d.dub_language_code("pt_PT-tugão") == "pt"
     assert d.is_cyhunspell_build_failure("autoreconf failed for cyhunspell") is True
     assert d.is_cyhunspell_build_failure("all good") is False
-    assert d._escape_sub_path("a:b'c\\d") == "'a\\:b\\'c\\\\d'"
+    from dubbing.subtitles import escape_sub_path
+    assert escape_sub_path("a:b'c\\d") == "'a\\:b\\'\\''c\\\\d'"
 
 
 def test_run_and_has_libass_paths(monkeypatch):

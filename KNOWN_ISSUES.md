@@ -46,7 +46,21 @@ This file records issues and learnings discovered during development so they do 
 - Impact: commands such as `git status` can fail even when the project files are otherwise usable.
 - Workaround: do not assume Git metadata is present; verify before using Git-based workflows.
 
+- `/tmp` on small tmpfs systems can fill up during tests with real media.
+- Impact: random `OSError` failures in the suite.
+- Workaround: `TMPDIR=/var/tmp .venv/bin/python -m pytest`.
+
+- `setup.ps1` and `install.bat` are checked by text-based tests only; no Windows machine is part of CI.
+- Impact: a Windows-only mistake can go unnoticed.
+- Workaround: please run them once on Windows after changing them, and share what you see.
+
 ## Learnings
+
+- ttk's `clam` theme leaves `TEntry`/`TCombobox` text black unless `foreground` is set, and readonly dropdowns show it on a grey field unless `fieldbackground` is mapped for `readonly`. Setting only backgrounds makes a dark theme unreadable. (2026-12)
+- clam's `Combobox.field` omits its right edge because the arrow button normally covers it. A custom arrow needs `Entry.field` instead. (2026-12)
+- `bind_all` reaches every dialog, and class bindings run before window bindings: Ctrl+O in a `Text` first inserts a newline, and a space typed in any field also reached the playback handler. Bind on the window, plus on the editor with `"break"`. (2026-12)
+- `<<Modified>>` arrives after the code that changed the text. Clear `edit_modified(False)` when marking text as saved, or freshly loaded text counts as unsaved. (2026-12)
+- ffmpeg `-shortest` ends a dubbed video at its last subtitle. Pad the audio to the source length instead. (2026-12)
 
 - Dubbing music+speech: never default Whisper VAD on for songs. Silero VAD drops sung vocals along with the music (real case: 5/52 segments kept, whole sung body lost) and `no_speech_prob` cannot post-filter (real sung segs scored 0.75–0.94). Use VAD-off + `condition_on_previous_text=False` + `hallucination_silence_threshold≈2s`; vocal separation (opt-in) is the proper music-content path.
 - NLLB needs FLORES codes on both sides. Passing short codes (`hu`) to `forced_bos_token_id` silently yields a wrong token (300 vs 256071 for `hun_Latn`) and gibberish output — map via a `nllb_code()` helper and set `tok.src_lang` too.
@@ -73,3 +87,11 @@ This file records issues and learnings discovered during development so they do 
 - Don't split one symptom into several root causes prematurely. The boxed icons, boxed accented characters, and "can't type accents" were all the same Tk/Xft issue; treating them as separate (font + input-method) produced a fix and docs for a problem that did not exist.
 - GUI defaults are the product for most users: the Dubbing Studio once defaulted to no-separation (music lost), video-refused (dev gate leaked into UI), and TTS-panel engine (wrong voice) — and every bad default shipped a bad dub silently. Best defaults + auto-install + deliverable audit now guard this; `dub_defaults()` keeps them testable without Tk.
 - Never offer a repo-venv pip install for a package that conflicts with the repo's pins. audio-separator needs numpy>=2 while this repo pins numpy 1.26.4 — one click broke Piper. Conflicting tools live in isolated envs with subprocess bridges; `pip_missing_specs` must never list them (regression-tested).
+- Write every user file through `replacing_file()` (a temporary sibling moved into place on success). Encoders truncate their target first, so a failed export or dropped download used to destroy good audio or leave a broken voice that looked installed. Automatic names go through `unique_output_path()`; only a path chosen in the save dialog for that run may be replaced.
+- A library accepting a keyword is not proof that it uses it. Coqui's `TTS.api.tts(speed=...)` drops the value silently, and XTTS speaker names must match the keys of `speakers_xtts.pth` exactly. Check such options against the real model's behaviour.
+- Use `len(text.get("1.0", index))` for Tk text offsets. `Text.count()` returns `None` for an empty range and counts each emoji as two characters.
+- Pausing belongs to the whole read-aloud session (`AudioPlayer.begin_session`), not to one audio file; otherwise a pause between two chunks is lost.
+- **"fatal: this operation must be run in a work tree" in the main checkout (fixed 2026-12-31).** A commit from a linked worktree exports `GIT_DIR` to its hooks. The hooks run the test suite, and a test's `git init` in a temporary folder then marked the shared repository as bare. `tests/conftest.py` now removes every `GIT_*` variable first (guarded by `tests/test_setup_scripts.py`). If you ever see this message, `git config --file .git/config core.bare false` repairs it; no files or commits are affected.
+- A long job needs its own "running" flag. Asking `Thread.is_alive()` from the finish callback still answers yes, which once left Start disabled for good. The document converter uses `_processing`. (2026-12)
+- One document that cannot be converted is marked with its reason and the batch continues; only a missing engine or voice ends it. (2026-12)
+- A voice download counts as complete only at the size in the catalog. A dropped connection used to leave a short file that looked installed. (2026-12)

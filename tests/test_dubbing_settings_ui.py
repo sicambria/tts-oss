@@ -188,10 +188,10 @@ def test_mux_video_passes_style(monkeypatch, tmp_path):
 
     def fake_run(cmd, **kw):
         seen["cmd"] = cmd
+        Path(cmd[-1]).write_bytes(b"v")
         return types_ns(0)
 
-    import subprocess as _sp
-    monkeypatch.setattr(_sp, "run", fake_run)
+    monkeypatch.setattr(vmod.proc, "run", fake_run)
     out = tmp_path / "dub.mp4"
     res = vmod.mux_video(tmp_path / "in.mp4", tmp_path / "mix.wav",
                          tmp_path / "dub.srt", out, True, style="FontSize=24")
@@ -220,13 +220,14 @@ def test_pipeline_source_track_uses_source_srt(monkeypatch, tmp_path):
         return out
 
     monkeypatch.setattr(vmod, "mux_video", fake_mux)
+    monkeypatch.setattr("dubbing.has_libass", lambda: True)
     monkeypatch.setattr(stages_mod, "fit_to_slot", lambda wav, dur, wd=None: (wav, False))
     monkeypatch.setattr(stages_mod, "concat_timeline",
                         lambda placed, total, out: (out.write_bytes(b"mix"), out)[1])
     monkeypatch.setattr(stages_mod, "mix_with_bg",
                         lambda dub, bg, ratio, out, **kw: (out.write_bytes(b"mix"), out)[1])
     job = DubJob(input=tmp_path / "a.mp4", target_lang="hu", output_dir=tmp_path / "out",
-                 subtitle_track="source")
+                 subtitle_track="source", burn_in=True)
     pipe = DubPipeline(job, log=lambda m: None)
     out = pipe.run(tmp_path,
                    extract=lambda s, d: (d.write_bytes(b"x"), d)[1],

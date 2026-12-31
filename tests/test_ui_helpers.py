@@ -8,15 +8,6 @@ import pytest
 import app
 
 
-class RecordingImage:
-    def __init__(self, **kwargs):
-        self.kwargs = kwargs
-        self.put_calls: list[tuple[str, tuple[int, int, int, int]]] = []
-
-    def put(self, color, *, to):
-        self.put_calls.append((color, to))
-
-
 class BindingWidget:
     def __init__(self):
         self.bindings = {}
@@ -32,28 +23,6 @@ class BindingWidget:
 
     def winfo_height(self):
         return 20
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("kind", "expected_calls"),
-    [
-        ("pause", 2),
-        ("resume", 6),
-        ("stop", 1),
-        ("load", 3),
-        ("generate", 4),
-        ("options", 6),
-        ("unknown", 0),
-    ],
-)
-def test_make_playback_icon_draws_the_expected_control_shape(kind, expected_calls):
-    with patch("app.PhotoImage", RecordingImage):
-        image = app.make_playback_icon("root", kind)
-
-    assert image.kwargs == {"master": "root", "width": 16, "height": 16}
-    assert len(image.put_calls) == expected_calls
-    assert all(color in {app.ACCENT, app.TEXT_BG} for color, _ in image.put_calls)
 
 
 @pytest.mark.unit
@@ -74,7 +43,7 @@ def test_tooltip_shows_only_once_and_is_destroyed_on_leave():
     top_level.assert_called_once_with(widget)
     popup.wm_overrideredirect.assert_called_once_with(True)
     popup.geometry.assert_called_once_with("+30+64")
-    label_factory.assert_called_once_with(popup, text="Load a text file", padding=(6, 3))
+    label_factory.assert_called_once_with(popup, text="Load a text file", padding=(8, 4), style="Tooltip.TLabel")
     label.pack.assert_called_once_with()
     popup.destroy.assert_called_once_with()
 
@@ -138,13 +107,7 @@ def test_context_menu_and_validated_entry_wire_interactions():
 
 
 @pytest.mark.unit
-def test_apply_theme_updates_an_existing_root_and_sentence_split_preserves_sentences():
-    root = MagicMock()
-    with patch("app.ttk.Style", return_value=MagicMock()):
-        app.apply_theme("light", root)
-
-    root.configure.assert_called_once_with(bg=app.THEMES["light"]["surface_bg"])
-    root.update_idletasks.assert_called_once_with()
+def test_sentence_split_preserves_sentences():
     assert app.sentence_split("First sentence.\n\nSecond sentence!") == ["First sentence.", "Second sentence!"]
 
 

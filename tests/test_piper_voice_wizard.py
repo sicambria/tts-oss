@@ -285,7 +285,7 @@ class TestPiperVoiceWizardDownload:
         app = _MockApp()
         wizard, mock_toplevel = _make_wizard(app)
         code = "en_US-foo-medium"
-        (piper_dir / f"{code}.onnx").write_bytes(b"x")
+        (piper_dir / f"{code}.onnx").write_bytes(b"x" * 5)
         (piper_dir / f"{code}.onnx.json").write_bytes(b"{}")
         wizard.catalog = {code: {"files": {f"a/{code}.onnx": {"size_bytes": 5}}}}
         wizard._download_voice_worker(code)

@@ -1,0 +1,20 @@
+# Everything the test suite needs, without the multi-gigabyte speech engines.
+# Install CPU torch 2.5.1 first (see .github/workflows/tests.yml).
+# Keep versions in step with requirements.txt and requirements-dubbing.txt.
+spylls>=0.1.7
+piper-tts==1.4.2
+pygame==2.6.1
+pydub==0.25.1
+imageio-ffmpeg==0.6.0
+numpy==1.26.4
+pillow>=13.0.0
+python-docx>=1.1.2
+odfpy>=1.4.1
+pypdf>=7.2.0
+ebooklib>=0.18
+beautifulsoup4>=4.12
+mobi>=0.3.3
+num2words>=0.5.12
+pytest>=9.0.3
+pytest-cov>=5.0
+ruff>=0.6

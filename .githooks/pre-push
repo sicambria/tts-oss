@@ -4,7 +4,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 VENV="$SCRIPT_DIR/.venv"
 
 echo "=== ruff check ==="
-"$VENV/bin/ruff" check "$SCRIPT_DIR/app.py" "$SCRIPT_DIR/tests/"
+"$VENV/bin/ruff" check "$SCRIPT_DIR"
 
 echo ""
 echo "=== pytest (--cov-fail-under=85) ==="

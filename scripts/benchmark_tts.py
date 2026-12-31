@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Benchmark all TTS engines in tts-oss on a one-page text."""
-import sys
-import time
-import threading
-import statistics
-import json
 import gc
+import json
+import statistics
+import sys
+import threading
+import time
 from pathlib import Path
 
 ROOT = str(Path(__file__).resolve().parents[1])
@@ -14,13 +14,11 @@ sys.path.insert(0, ROOT)
 import psutil
 import soundfile as sf
 
-import app as A
-from app import (
-    SynthesisRequest,
-    ENGINE_PIPER,
-    ENGINE_XTTS,
-    ENGINE_POCKET,
-)
+import app as app_module
+from app import ENGINE_PIPER
+from app import ENGINE_POCKET
+from app import ENGINE_XTTS
+from app import SynthesisRequest
 
 OUT = Path("/tmp/opencode/bench_out")
 OUT.mkdir(parents=True, exist_ok=True)
@@ -41,7 +39,6 @@ PROSE = (
 
 
 def build_text(target_words: int = 500) -> str:
-    words = PROSE.split()
     sentences = []
     while sum(len(s.split()) for s in sentences) < target_words:
         for sentence in PROSE.replace(". ", ".|").replace("? ", "?|").replace("! ", "!|").split("|"):
@@ -68,7 +65,7 @@ class CpuSampler:
         self._thread.start()
 
     def _run(self):
-        prev = None
+        prev, prev_t = None, 0.0
         while not self._stop:
             try:
                 t = self._p.cpu_times()
@@ -110,7 +107,6 @@ def bench(name, make_request, synthesize_fn, preload_fn):
     pid = proc.pid
 
     # --- load (warm) phase ---
-    rss_before = proc.memory_info().rss
     t0 = time.time()
     sampler = CpuSampler(pid)
     sampler.start()
@@ -175,7 +171,7 @@ def main():
         gc.collect()
 
     # --- Piper (smallest footprint first) ---
-    svc = A.PiperService(log)
+    svc = app_module.PiperService(log)
     voice_code = "en_US-lessac-medium"
 
     def pip_make(out):
@@ -201,7 +197,7 @@ def main():
     free(svc)
 
     # --- Pocket TTS ---
-    svc = A.PocketTTSService(log)
+    svc = app_module.PocketTTSService(log)
 
     def pocket_make(out):
         return SynthesisRequest(
@@ -227,7 +223,7 @@ def main():
     free(svc)
 
     # --- XTTS v2 (heaviest footprint last, so it can't skew the others) ---
-    svc = A.XTTSService(log)
+    svc = app_module.XTTSService(log)
 
     def xtts_make(out):
         return SynthesisRequest(
@@ -237,7 +233,7 @@ def main():
             engine=ENGINE_XTTS,
             piper_voice_label="",
             piper_voice_code="",
-            speaker_name=A.DEFAULT_SPEAKER,
+            speaker_name=app_module.DEFAULT_SPEAKER,
             speaker_wav="",
         )
 

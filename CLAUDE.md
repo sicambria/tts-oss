@@ -29,12 +29,13 @@ Core TTS app lives in `app.py`. Dubbing Studio lives in the `dubbing/` package. 
 - `SynthesisCoordinator` — top-level engine router. Resolves `Auto` to Piper, XTTS, or Pocket based on language, reference WAV, and installed voices (via `select_engine()`), then delegates to the right service.
 - `PiperService` — runs Piper TTS locally. Loads `.onnx` voice models from `voices/piper/`. Caches loaded voices in memory.
 - `XTTSService` — loads and runs the Coqui XTTS v2 model (`tts_models/multilingual/multi-dataset/xtts_v2`). Lazy-loaded on first synthesis. Patches `torch.load` to set `weights_only=False` for compatibility.
-- `PocketTTSService` — runs the Pocket TTS engine. Voice must come from `POCKET_PREDEFINED_VOICES`.
+- `PocketTTSService` — runs the Pocket TTS engine. Voice comes from `POCKET_PREDEFINED_VOICES` or a reference recording.
 - `AudioPlayer` — wraps `pygame.mixer` for read-aloud playback with pause/resume/stop.
 - `App` — the `Tk` root window. Owns all UI state, spawns synthesis on background threads, routes log messages through a `queue.Queue` flushed by a periodic `root.after` callback.
 - `PiperVoiceWizard` — a `Toplevel` dialog for browsing and downloading additional Piper voices from the official catalog.
 - `DocumentToAudioWizard`, `LanguageLearningWizard`, `SettingsDialog` — additional `Toplevel` dialogs (document conversion, language learning, app settings).
-- Dubbing Studio engine code lives in the `dubbing/` package (`pipeline`, `stages`, `subtitles`, `video`, `spellcheck`, `config`); its wizard UI is `dubbing/ui_wizard.py`.
+- Theme layer: `THEMES`, `apply_theme()`, `retheme_widgets()`, `set_button_icon()` in `app.py`; icon shapes in `ui_icons.py`. Colours and fonts are set only there.
+- Dubbing Studio engine code lives in the `dubbing/` package (`pipeline`, `stages`, `proc`, `subtitles`, `video`, `voices`, `spellcheck`, `quality`, `config`); its wizard UI is `dubbing/ui_wizard.py`.
 
 **Text chunking:**
 
@@ -42,7 +43,7 @@ Long text is split into ≤280-character chunks before synthesis. `chunk_text_wi
 
 **Settings:**
 
-`settings.json` at the project root persists the default Piper voice label across sessions. Read via `load_app_settings()`, written via `save_app_settings()`.
+`settings.json` at the project root persists preferences across sessions. `App.on_settings_applied()` makes changes take effect at once. Read via `load_app_settings()`, written via `save_app_settings()`.
 
 **Voice files:**
 

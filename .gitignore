@@ -85,6 +85,7 @@ ipython_config.py
 .env
 .envrc
 .venv/
+.venv
 env/
 venv/
 ENV/
@@ -94,8 +95,10 @@ venv.bak/
 # Project-specific runtime artifacts
 output/
 voices/
+voices
 settings.json
 settings.json.bak
+settings.json.corrupt
 settings.json.tmp
 
 # Tool caches
@@ -126,6 +129,8 @@ __marimo__/
 input/*
 .prepush-logs/
 .harness/state/
+# Written by session hooks on each machine; lasting notes belong in memory.md.
+.harness/memory/episodic/*.md
 .worktrees/
 
 # kaizen overlays are committed (scoped exceptions to the rules above):

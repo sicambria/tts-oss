@@ -152,6 +152,51 @@ def _generate_pairs(self):
 
 ---
 
+## 11. Measuring Only the Code That Is Easy to Test
+
+**Problem:** `exclude_lines = ["class App:", …]` reported 88% coverage while every window class was left out. The honest figure was 65%, and the gap held lost files and unreadable text.
+
+**Fix:** No class- or function-level exclusions. Use the `real_app` fixture. If something truly cannot run in tests, omit the file with a reason in `pyproject.toml`.
+
+---
+
+## 12. Mock-Only UI Tests
+
+**Problem:** Mocked widgets accept any call, so tests stayed green while dark-theme fields showed black on black, dropdowns were cut to "Hun", and typing a space paused playback.
+
+**Fix:** Assert on real widgets: `winfo_ismapped()`, geometry, `event_generate()`, style lookups. Then look at the snapshots.
+
+---
+
+## 13. Overwriting Someone's Finished Work
+
+**Problem:** A default name (`speech.mp3`), two chapters called "Introduction", or a cancelled save dialog replaced existing audio without a word.
+
+```python
+# BAD - the previous result is gone, even when this export fails halfway
+audio.export("speech.mp3")
+```
+
+**Fix:** `unique_output_path()` for automatic names, a temporary sibling plus `os.replace()` for writing, and "Cancel" that changes nothing.
+
+---
+
+## 14. Status Derived from `Thread.is_alive()` Inside the Finish Callback
+
+**Problem:** The worker schedules "done" and is often still alive when the UI handles it, so buttons stay disabled now and then.
+
+**Fix:** An explicit running flag, set before start and cleared in the UI callback.
+
+---
+
+## 15. Hints Stored as Editor Content
+
+**Problem:** A placeholder inserted into a `Text` widget can be read aloud, counted as unsaved work, and restored by Undo.
+
+**Fix:** Place a label over the empty editor.
+
+---
+
 ## Checklist for PRs
 
 Before committing, verify:
@@ -166,3 +211,7 @@ Before committing, verify:
 - [ ] All `Entry`/`Text` widgets have context menus
 - [ ] User-input string matching is normalized
 - [ ] Optional dependencies checked at feature entry point
+- [ ] Cancel changes nothing, and automatic names never replace a file
+- [ ] New windows work with Escape, Tab, and at their minimum size
+- [ ] UI changes were viewed in light, dark, and high-contrast snapshots
+- [ ] No new coverage exclusions

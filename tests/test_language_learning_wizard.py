@@ -56,7 +56,7 @@ def wizard() -> LanguageLearningWizard:
     instance.level_var = Var(1)
     instance.count_var = Var(2)
     instance.max_length_var = Var(80)
-    instance.plural_chance_var = Var(0.3)
+    instance.plural_percent_var = Var(30)
     instance.seed_var = Var("")
     instance.top_n_var = Var("")
     instance.base_word_var = Var("")
@@ -104,8 +104,8 @@ class TestLanguageLearningWizardSettings:
 
         instance._apply_preset()
 
-        assert instance.level_var.get() == CEFR_PRESETS["B2"]["level"]
-        assert instance.count_var.get() == CEFR_PRESETS["B2"]["count"]
+        assert int(instance.level_var.get()) == CEFR_PRESETS["B2"]["level"]
+        assert int(instance.count_var.get()) == CEFR_PRESETS["B2"]["count"]
         assert instance.settings == CEFR_PRESETS["B2"]
 
     def test_collect_settings_converts_optional_fields(self):

@@ -57,7 +57,12 @@ export function hostFingerprints(opts = {}) {
   };
   const host = pick(opts.host, () => os.hostname());
   return {
-    user: pick(opts.user, () => os.userInfo().username),
+    // GitHub's shared CI login is the ordinary word `runner`: as a bare token it identifies nobody
+    // and matches prose like "test runner". Home paths under it are still caught structurally.
+    user: pick(opts.user, () => {
+      const name = os.userInfo().username;
+      return process.env.GITHUB_ACTIONS === 'true' && name === 'runner' ? null : name;
+    }),
     home: pick(opts.home, () => os.homedir()),
     // Bare short hostname only (drop the DNS domain: `box.local` → `box`).
     host: host ? host.split('.')[0] : null,

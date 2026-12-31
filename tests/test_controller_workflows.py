@@ -11,6 +11,12 @@ from app import App
 from app import SettingsDialog
 
 
+@pytest.fixture(autouse=True)
+def private_settings_file(tmp_path, monkeypatch):
+    """Saving settings in a test must never touch the project's own settings.json."""
+    monkeypatch.setattr("app.APP_SETTINGS_PATH", tmp_path / "settings.json")
+
+
 class Var:
     def __init__(self, value=None):
         self.value = value
@@ -67,8 +73,8 @@ def controller():
     value.practice_session = None
     value.read_translations = Var(False)
     value.language_display = Var("Hungarian")
-    value.read_translations_check = MagicMock()
-    value.export_pairs_button = MagicMock()
+    value.practice_panel = MagicMock()
+    value.options_shown = Var(True)
     value.clear_read_aloud_highlight = MagicMock()
     value.enqueue_log = MagicMock()
     value.settings = {"general": {"confirm_on_exit": True}}
@@ -78,6 +84,7 @@ def controller():
     value.worker = None
     value.voice_wizard = value.doc_wizard = value.lang_learning_wizard = None
     value._text_dirty = False
+    value._mark_text_clean = MagicMock()
     return value
 
 
@@ -174,6 +181,7 @@ def test_settings_dialog_collect_apply_and_reset():
     with (
         patch("app.ask_yes_no", return_value=True),
         patch("app.save_app_settings"),
+        patch("app.apply_theme"),
         patch("app.SettingsDialog") as reopened,
     ):
         dialog._on_reset()

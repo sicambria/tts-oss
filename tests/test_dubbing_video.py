@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from pathlib import Path
 
 
 def _capture_cmd(monkeypatch, libass_ok: bool = True) -> list:
@@ -11,11 +12,11 @@ def _capture_cmd(monkeypatch, libass_ok: bool = True) -> list:
 
     def fake_run(cmd, **kwargs):
         seen.append(cmd)
+        Path(cmd[-1]).write_bytes(b"video")  # ffmpeg writes its last argument
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(video_mod, "has_libass", lambda: libass_ok)
-    monkeypatch.setattr(video_mod, "subprocess",
-                        __import__("types").SimpleNamespace(run=fake_run))
+    monkeypatch.setattr(video_mod.proc, "run", fake_run)
     return seen
 
 
@@ -131,24 +132,15 @@ def test_mux_burn_needs_libass(tmp_path, monkeypatch):
 
 def test_mux_softsub_success_mocked(tmp_path, monkeypatch):
     import dubbing.video as video_mod
-    monkeypatch.setattr(video_mod, "subprocess",
-                        __import__("types").SimpleNamespace(
-                            run=lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "")))
+    _capture_cmd(monkeypatch)
     out = video_mod.mux_video(tmp_path / "v.mp4", tmp_path / "a.wav", tmp_path / "s.srt",
                               tmp_path / "out.mp4", False)
-    assert out == tmp_path / "out.mp4"
+    assert out == tmp_path / "out.mp4" and out.read_bytes() == b"video"
 
 
 def test_mux_burn_success_mocked(tmp_path, monkeypatch):
-    import types
-
     import dubbing.video as video_mod
-    monkeypatch.setattr(video_mod, "has_libass", lambda: True)
-    seen: list = []
-    def fake_run(cmd, **kwargs):
-        seen.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-    monkeypatch.setattr(video_mod, "subprocess", types.SimpleNamespace(run=fake_run))
+    seen = _capture_cmd(monkeypatch)
     out = video_mod.mux_video(tmp_path / "v.mp4", tmp_path / "a.wav", tmp_path / "s.srt",
                               tmp_path / "out.mp4", True)
     assert out == tmp_path / "out.mp4"
@@ -156,12 +148,10 @@ def test_mux_burn_success_mocked(tmp_path, monkeypatch):
 
 
 def test_mux_failure_raises(tmp_path, monkeypatch):
-    import types
-
     import dubbing.video as video_mod
     def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 1, "", "mux boom")
-    monkeypatch.setattr(video_mod, "subprocess", types.SimpleNamespace(run=fake_run))
+        return subprocess.CompletedProcess(cmd, 1, "mux boom", "")
+    monkeypatch.setattr(video_mod.proc, "run", fake_run)
     import pytest
     with pytest.raises(RuntimeError, match="Video mux failed"):
         video_mod.mux_video(tmp_path / "v.mp4", tmp_path / "a.wav", tmp_path / "s.srt",

@@ -7,6 +7,8 @@ from pathlib import Path
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+import pytest
+
 from app import DEFAULT_PIPER_VOICE_LABEL
 from app import DEFAULT_SPEAKER
 from app import ENGINE_AUTO
@@ -14,6 +16,12 @@ from app import PREVIEW_OUTPUT_PATH
 from app import App
 from app import get_default_music_folder
 from app import piper_preview_text
+
+
+@pytest.fixture(autouse=True)
+def private_settings_file(tmp_path, monkeypatch):
+    """Saving settings in a test must never touch the project's own settings.json."""
+    monkeypatch.setattr("app.APP_SETTINGS_PATH", tmp_path / "settings.json")
 
 
 class _MockVar:
@@ -39,6 +47,8 @@ class _MockText:
     def get(self, start, end):
         if start == "sel.first" and end == "sel.last":
             return self._selection or ""
+        if end == "1.0":
+            return ""
         return self._content
 
     def insert(self, index, text):
@@ -106,6 +116,7 @@ def _make_app():
         app.last_selection_start_offset = None
         app.engine_hint = MagicMock()
         app._text_dirty = False
+        app._mark_text_clean = MagicMock()
         app.text = _MockText()
         app.text._content = "Hello world. This is a test."
         app.log = _MockText()
@@ -407,9 +418,9 @@ class TestUpdatePlaybackToggleLabel:
 class TestTextIndexToOffset:
     def test_returns_char_count(self):
         app = _make_app()
-        app.text.count = MagicMock(return_value=[10])
-        result = app.text_index_to_offset("1.5")
-        assert result == 10
+        app.text.get = MagicMock(return_value="ten chars!")
+        assert app.text_index_to_offset("1.10") == 10
+        app.text.get.assert_called_once_with("1.0", "1.10")
 
 
 class TestOffsetToTextIndex:
@@ -576,7 +587,8 @@ class TestPickOutputFile:
     def test_pick_sets_output_path(self):
         app = _make_app()
         with patch("app.filedialog.asksaveasfilename", return_value="/tmp/speech.mp3"):
-            app.pick_output_file()
+            with patch("app.save_app_settings"):
+                app.pick_output_file()
         assert app.output_file.get() == "/tmp/speech.mp3"
 
     def test_pick_cancelled(self):
@@ -713,7 +725,7 @@ class TestStartGeneration:
     def test_starts_worker(self):
         app = _make_app()
         app.worker = None
-        req = MagicMock()
+        req = app.collect_request()
         with patch.object(app, "collect_request", return_value=req):
             with patch.object(app.service, "resolve_engine", return_value="Piper"):
                 with patch.object(app, "show_generation_modal"):
@@ -1142,10 +1154,8 @@ class TestGetReadAloudStartOffsetSelection:
         app.text._content = "Hello world test here."
         app.text._selection = None
         app.text.tag_ranges = MagicMock(return_value=("sel.first", "sel.last"))
-        app.text.index = MagicMock(return_value="1.5")
-        app.text.count = MagicMock(return_value=[5])
-        result = app.get_read_aloud_start_offset(widget_index="1.5")
-        assert result is not None
+        app.text.get = lambda start, end: "Hello world test here."[: 8 if end == "1.8" else None]
+        assert app.get_read_aloud_start_offset(widget_index="1.8") == len("Hello ")
 
     def test_with_last_selection_offset(self):
         app = _make_app()
