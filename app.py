@@ -13,6 +13,7 @@ import threading
 import time
 import warnings
 import webbrowser
+from collections.abc import Collection
 from dataclasses import dataclass
 from dataclasses import replace
 from enum import Enum
@@ -843,6 +844,19 @@ def chunk_text_with_offsets(
             chunks.append(TextChunk(text=chunk_text_value, start=chunk_start, end=chunk_end))
         chunk_start_index = chunk_end_index + 1
     return chunks
+
+
+def unique_output_path(path: Path, taken: Collection[Path] = ()) -> Path:
+    """Return ``path``, or a numbered sibling when it exists on disk or in ``taken``.
+
+    Automatic names go through here so finished audio is never silently replaced.
+    """
+    candidate = path
+    number = 2
+    while candidate in taken or candidate.exists():
+        candidate = path.with_name(f"{path.stem}-{number}{path.suffix}")
+        number += 1
+    return candidate
 
 
 def output_format_for_path(path: Path) -> str:

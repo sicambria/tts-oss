@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import importlib.util
+import sys
+import types
 from pathlib import Path
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -12,6 +15,15 @@ from app import POCKET_VOICE_DIR
 from app import PocketTTSService
 from app import SynthesisRequest
 from app import chunk_text_with_offsets
+
+
+@pytest.fixture(autouse=True)
+def pocket_package(monkeypatch):
+    """Let CI patch ``pocket_tts.TTSModel`` without installing the full engine."""
+    if importlib.util.find_spec("pocket_tts") is None:
+        stub = types.ModuleType("pocket_tts")
+        stub.TTSModel = None
+        monkeypatch.setitem(sys.modules, "pocket_tts", stub)
 
 
 def _make_request(text: str = "Hello world.", **overrides) -> SynthesisRequest:

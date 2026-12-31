@@ -161,3 +161,13 @@ class TestOutputFormatForPath:
     def test_invalid_format_raises(self):
         with pytest.raises(ValueError, match="Unsupported output format"):
             output_format_for_path(Path("file.flac"))
+
+
+def test_unique_output_path_never_reuses_a_name_on_disk_or_in_this_run(tmp_path):
+    from app import unique_output_path
+
+    first = tmp_path / "book.mp3"
+    assert unique_output_path(first) == first
+    first.write_bytes(b"finished audio")
+    assert unique_output_path(first) == tmp_path / "book-2.mp3"
+    assert unique_output_path(first, {tmp_path / "book-2.mp3"}) == tmp_path / "book-3.mp3"

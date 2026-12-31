@@ -85,6 +85,7 @@ ipython_config.py
 .env
 .envrc
 .venv/
+.venv
 env/
 venv/
 ENV/
@@ -94,6 +95,7 @@ venv.bak/
 # Project-specific runtime artifacts
 output/
 voices/
+voices
 settings.json
 settings.json.bak
 settings.json.tmp
