@@ -287,7 +287,7 @@ class TestPiperVoiceWizardDownload:
         code = "en_US-foo-medium"
         (piper_dir / f"{code}.onnx").write_bytes(b"x")
         (piper_dir / f"{code}.onnx.json").write_bytes(b"{}")
-        wizard.catalog = {code: {"files": {f"a/{code}.onnx": {"size_bytes": 5}}}}
+        wizard.catalog = {code: {"files": {f"a/{code}.onnx": {"size_bytes": 1}}}}
         wizard._download_voice_worker(code)
         callbacks = [call.args[1] for call in mock_toplevel.after.call_args_list if call.args and callable(call.args[1])]
         for callback in callbacks:

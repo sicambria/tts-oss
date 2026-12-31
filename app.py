@@ -2611,9 +2611,28 @@ class AudioPlayer:
         return self._paused
 
 
+def _call_in_window(window, callback: Callable[[], None]) -> None:
+    """Run ``callback`` on the UI thread, unless ``window`` has been closed by then."""
+
+    def run_if_open() -> None:
+        if window.winfo_exists():
+            callback()
+
+    window.after(0, run_if_open)
+
+
+def _bind_escape(window, close: Callable[[], None]) -> None:
+    """Let Escape close ``window`` without also reaching the app-wide shortcuts."""
+
+    def on_escape(_event=None) -> str:
+        close()
+        return "break"
+
+    window.bind("<Escape>", on_escape)
+
+
 class PiperVoiceWizard:
     def __init__(self, app: "App") -> None:
-        self.app = app
         self.app = app
         self.window = Toplevel(app.root)
         self.window.transient(app.root)
@@ -2627,8 +2646,8 @@ class PiperVoiceWizard:
         self.status = StringVar(value="Loading Piper voice catalog...")
 
         self.catalog: dict[str, dict] = {}
+        self.catalog_error = ""
         self.filtered_codes: list[str] = []
-        self.downloading = False
         self.previewing = False
         self.preview_stop_event = threading.Event()
         self.progress_text = StringVar(value="")
@@ -2639,7 +2658,41 @@ class PiperVoiceWizard:
         self.search.trace_add("write", self.apply_filters)
         self.quality.trace_add("write", self.apply_filters)
         self.installed_only.trace_add("write", self.apply_filters)
-        threading.Thread(target=self.load_catalog, daemon=True).start()
+        self.window.protocol("WM_DELETE_WINDOW", self._on_close)
+        _bind_escape(self.window, self._on_close)
+        self.refresh_catalog()
+        if self.downloading:
+            self._follow_running_download()
+
+    @property
+    def downloading(self) -> bool:
+        """Whether a voice download is running; kept on the app so it outlives this window."""
+        return getattr(self.app, "voice_download_active", False)
+
+    @downloading.setter
+    def downloading(self, active: bool) -> None:
+        self.app.voice_download_active = active
+
+    def _on_close(self) -> None:
+        if self.previewing:
+            self._stop_preview()
+        self.window.destroy()
+
+    def _follow_running_download(self) -> None:
+        """Reflect a download that was started before this window was reopened."""
+        self.download_button.configure(state="disabled")
+        self.status.set("A voice is still downloading. You can start another one when it is done.")
+
+        def check() -> None:
+            if not self.window.winfo_exists():
+                return
+            if self.downloading:
+                self.window.after(300, check)
+                return
+            self.download_button.configure(state="normal")
+            self.apply_filters()
+
+        self.window.after(300, check)
 
     def _build_ui(self) -> None:  # pragma: no cover
         frame = ttk.Frame(self.window, padding=12)
@@ -2681,15 +2734,15 @@ class PiperVoiceWizard:
 
         actions = ttk.Frame(frame)
         actions.grid(row=2, column=0, sticky="ew", pady=(12, 0))
-        ttk.Button(actions, text="↻ Refresh Catalog", command=self.refresh_catalog).pack(side="left")
-        self.delete_button = ttk.Button(actions, text="🗑 Delete Installed", command=self.delete_selected)
+        ttk.Button(actions, text="Refresh", command=self.refresh_catalog).pack(side="left")
+        self.delete_button = ttk.Button(actions, text="Delete", command=self.delete_selected)
         self.delete_button.pack(side="left", padx=(8, 0))
-        self.play_sample_button = ttk.Button(actions, text="▶ Play Sample", command=self.play_sample)
+        self.play_sample_button = ttk.Button(actions, text="Play sample", command=self.play_sample)
         self.play_sample_button.pack(side="left", padx=(8, 0))
-        ttk.Button(actions, text="🔗 Open Sample Page", command=self.open_sample_page).pack(side="left", padx=(8, 0))
-        self.download_button = ttk.Button(actions, text="↓ Download Selected", style="Accent.TButton", command=self.download_selected)
+        ttk.Button(actions, text="Open sample page", command=self.open_sample_page).pack(side="left", padx=(8, 0))
+        self.download_button = ttk.Button(actions, text="Download", style="Accent.TButton", command=self.download_selected)
         self.download_button.pack(side="right")
-        ttk.Button(actions, text="★ Set As Default", command=self.set_selected_default).pack(side="right", padx=(0, 8))
+        ttk.Button(actions, text="Set as default", command=self.set_selected_default).pack(side="right", padx=(0, 8))
 
         ttk.Label(frame, textvariable=self.status).grid(row=3, column=0, sticky="w", pady=(10, 0))
 
@@ -2702,22 +2755,32 @@ class PiperVoiceWizard:
         self.progress_row.grid_remove()
 
     def refresh_catalog(self) -> None:
-        if self.downloading:
-            return
         self.status.set("Refreshing Piper voice catalog...")
         threading.Thread(target=self.load_catalog, daemon=True).start()
 
     def load_catalog(self) -> None:
+        from http.client import HTTPException
+
         try:
             with urlopen(PIPER_VOICES_JSON_URL, timeout=15) as response:
                 catalog = json.load(response)
-        except Exception as exc:
-            error_message = f"Failed to load Piper catalog: {exc}"
-            self.window.after(0, lambda message=error_message: self.status.set(message))
+        except (OSError, ValueError, HTTPException) as exc:
+            _call_in_window(self.window, lambda error=str(exc): self._on_catalog_failed(error))
             return
+        _call_in_window(self.window, lambda: self._on_catalog_loaded(catalog))
 
+    def _on_catalog_loaded(self, catalog: dict[str, dict]) -> None:
         self.catalog = catalog
-        self.window.after(0, self.apply_filters)
+        self.catalog_error = ""
+        self.apply_filters()
+
+    def _on_catalog_failed(self, error: str) -> None:
+        self.app.enqueue_log(f"Could not load the Piper voice catalog: {error}")
+        self.catalog_error = (
+            "The online catalog could not be reached. Voices you already have are still listed; "
+            "choose Refresh to try again."
+        )
+        self.apply_filters()
 
     def installed_codes(self) -> set[str]:
         return {
@@ -2735,15 +2798,17 @@ class PiperVoiceWizard:
             self.tree.delete(item)
 
         self.filtered_codes = []
-        for voice_code in sorted(self.catalog):
-            info = self.catalog[voice_code]
+        # Installed voices are always listed, so they can be managed offline too.
+        for voice_code in sorted(installed_codes.union(self.catalog)):
+            info = self.catalog.get(voice_code)
             label = label_for_piper_voice(voice_code, info)
+            voice_quality = info.get("quality", "") if info is not None else voice_code.rsplit("-", 1)[-1]
             haystack = f"{label} {voice_code}".lower()
             is_installed = voice_code in installed_codes
 
             if search_text and search_text not in haystack:
                 continue
-            if quality != "all" and info.get("quality") != quality:
+            if quality != "all" and voice_quality != quality:
                 continue
             if self.installed_only.get() and not is_installed:
                 continue
@@ -2753,10 +2818,11 @@ class PiperVoiceWizard:
                 "",
                 "end",
                 iid=voice_code,
-                values=(label, voice_code, info.get("quality", ""), "Yes" if is_installed else "No"),
+                values=(label, voice_code, voice_quality, "Yes" if is_installed else "No"),
             )
 
-        self.status.set(f"{len(self.filtered_codes)} voice(s) shown.")
+        shown = f"{len(self.filtered_codes)} voice(s) shown."
+        self.status.set(f"{shown} {self.catalog_error}".strip())
 
     def selected_voice_code(self) -> str | None:
         selection = self.tree.selection()
@@ -2775,23 +2841,48 @@ class PiperVoiceWizard:
         self.status.set(f"Downloading {voice_code}...")
         threading.Thread(target=self._download_voice_worker, args=(voice_code,), daemon=True).start()
 
+    @staticmethod
+    def _files_to_download(voice_info: dict) -> list[PiperDownloadFile]:
+        """Files that are missing, or shorter on disk than the catalog says they should be."""
+        files = piper_download_files(voice_info, PIPER_VOICE_DIR)
+        known = {file.local_path for file in files}
+        for rel_path, entry in voice_info.get("files", {}).items():
+            local_path = PIPER_VOICE_DIR / Path(rel_path).name
+            size = int(entry.get("size_bytes", 0)) if isinstance(entry, dict) else 0
+            if (
+                rel_path.endswith((".onnx", ".onnx.json"))
+                and local_path not in known
+                and local_path.is_file()
+                and local_path.stat().st_size < size
+            ):
+                files.append(PiperDownloadFile(rel_path, local_path, size))
+        return files
+
+    def _voice_ready(self, voice_code: str, message: str) -> None:
+        if self.window.winfo_exists():
+            self.app.reload_piper_voices(preferred_code=voice_code)
+            self.apply_filters()
+            self.status.set(message)
+        else:
+            # The window was closed meanwhile: offer the voice, but leave the
+            # language and voice chosen in the main window alone.
+            self.app.reload_piper_voices()
+
     def _download_voice_worker(self, voice_code: str) -> None:
+        from http.client import HTTPException
+
         try:
             PIPER_VOICE_DIR.mkdir(parents=True, exist_ok=True)
             info = self.catalog.get(voice_code, {})
-            files = piper_download_files(info, PIPER_VOICE_DIR)
+            files = self._files_to_download(info)
 
             if not files:
-                def on_already_installed() -> None:
-                    self.app.reload_piper_voices(preferred_code=voice_code)
-                    self.apply_filters()
-                    self.status.set(f"{voice_code} is already installed.")
-                self.window.after(0, on_already_installed)
+                self.window.after(0, lambda: self._voice_ready(voice_code, f"{voice_code} is already installed."))
                 return
 
             total_bytes = sum(file.size_bytes for file in files)
             completed_bytes = 0
-            self.window.after(0, self._show_download_progress)
+            _call_in_window(self.window, self._show_download_progress)
 
             def on_progress(done: int, _total: int) -> None:
                 self._schedule_progress_update(completed_bytes + done, total_bytes)
@@ -2802,25 +2893,24 @@ class PiperVoiceWizard:
                 )
                 stream_download(piper_download_url(file.rel_path), file.local_path, on_progress)
                 completed_bytes += file.size_bytes
-            self.window.after(0, lambda: self._apply_download_progress(total_bytes, total_bytes))
-        except Exception as exc:
-            error_message = f"Download failed: {exc}"
-            self.window.after(0, lambda message=error_message: self.status.set(message))
+            _call_in_window(self.window, lambda: self._apply_download_progress(total_bytes, total_bytes))
+        except (OSError, ValueError, RuntimeError, HTTPException) as exc:
+            error_message = f"{voice_code} could not be downloaded: {exc}. Choose Download to try again."
+            self.app.enqueue_log(error_message)
+            _call_in_window(self.window, lambda: self.status.set(error_message))
         else:
-            def on_done() -> None:
-                self.app.reload_piper_voices(preferred_code=voice_code)
-                self.apply_filters()
-                self.status.set(f"Downloaded {voice_code}.")
-            self.window.after(0, on_done)
+            self.window.after(0, lambda: self._voice_ready(voice_code, f"Downloaded {voice_code}."))
         finally:
-            def on_finish() -> None:
-                self.downloading = False
-                self.download_button.configure(state="normal")
-                self._hide_download_progress()
-            self.window.after(0, on_finish)
+            self.window.after(0, self._on_download_finished)
+
+    def _on_download_finished(self) -> None:
+        self.downloading = False
+        if self.window.winfo_exists():
+            self.download_button.configure(state="normal")
+            self._hide_download_progress()
 
     def _schedule_download_status(self, message: str) -> None:
-        self.window.after(0, lambda message=message: self.status.set(message))
+        _call_in_window(self.window, lambda: self.status.set(message))
 
     def _show_download_progress(self) -> None:
         self.download_progress["value"] = 0
@@ -2840,7 +2930,7 @@ class PiperVoiceWizard:
             return
         self._progress_update_queued = True
         self._last_progress_update = now
-        self.window.after(0, lambda: self._apply_download_progress(done, total))
+        _call_in_window(self.window, lambda: self._apply_download_progress(done, total))
 
     def _apply_download_progress(self, done: int, total: int) -> None:
         self._progress_update_queued = False
@@ -2904,7 +2994,7 @@ class PiperVoiceWizard:
             return
         self.previewing = True
         self.preview_stop_event = threading.Event()
-        self.play_sample_button.configure(text="■ Stop Preview")
+        self.play_sample_button.configure(text="Stop sample")
         self.status.set(f"Preparing sample for {voice_code}...")
         threading.Thread(
             target=self._preview_worker,
@@ -2938,18 +3028,18 @@ class PiperVoiceWizard:
             self.app.player.play_blocking(preview_path, stop_event)
         except Exception as exc:
             error_message = str(exc)
-            self.window.after(0, lambda message=error_message: self.status.set(f"Preview failed: {message}"))
+            _call_in_window(self.window, lambda: self.status.set(f"The sample could not be played: {error_message}"))
         finally:
             if preview_path is not None:
                 try:
                     preview_path.unlink(missing_ok=True)
                 except OSError:
                     pass
-            self.window.after(0, self._preview_finished)
+            _call_in_window(self.window, self._preview_finished)
 
     def _preview_finished(self) -> None:
         self.previewing = False
-        self.play_sample_button.configure(text="▶ Play Sample")
+        self.play_sample_button.configure(text="Play sample")
 
     def open_sample_page(self) -> None:
         voice_code = self.selected_voice_code()
@@ -2979,9 +3069,6 @@ class PiperVoiceWizard:
     def _rebuild_styles(self) -> None:
         """Refresh wizard styles after theme change."""
         self.tree.configure(style="Treeview")
-        self.status_label = getattr(self, 'status_label', None)
-        if self.status_label:
-            self.status_label.configure(style="TLabel")
         self.window.update_idletasks()
 
 
