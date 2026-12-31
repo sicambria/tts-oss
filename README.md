@@ -125,6 +125,7 @@ The **Help** menu includes an About dialog and a link to the project's
   - Downloads show a live progress bar; completed voices can be deleted from the wizard (the three bundled voices are kept).
   - `Play Sample` synthesizes a short preview with an installed voice; `Open Sample Page` opens the official sample in your browser for any catalog voice.
 - `XTTS v2` is the option that supports built-in speaker selection and reference voice cloning.
+- XTTS v2 can also read Japanese once you add its optional text packages: `pip install cutlet unidic-lite`. Japanese appears in the language list after a restart.
 - Leave `Reference WAV` empty to use the built-in speaker name.
 - If you provide a reference voice file, the app uses that instead of the built-in speaker.
 - The first synthesis run is slow because XTTS downloads and loads the model.

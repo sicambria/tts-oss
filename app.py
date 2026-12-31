@@ -42,6 +42,7 @@ from tkinter import IntVar
 from tkinter import Menu
 from tkinter import PhotoImage
 from tkinter import StringVar
+from tkinter import TclError
 from tkinter import Text
 from tkinter import Tk
 from tkinter import Toplevel
@@ -1325,10 +1326,7 @@ class DocumentExtractor:
             raise RuntimeError(f"MOBI extraction failed: {exc}") from exc
         finally:
             if temp_dir is not None:
-                try:
-                    _shutil_mod.rmtree(str(temp_dir), ignore_errors=True)
-                except Exception:
-                    pass
+                _shutil_mod.rmtree(str(temp_dir), ignore_errors=True)
 
     @staticmethod
     def extract_chapters(
@@ -1540,10 +1538,7 @@ class DocumentExtractor:
             raise RuntimeError(f"MOBI extraction failed: {exc}") from exc
         finally:
             if temp_dir is not None:
-                try:
-                    _shutil_mod.rmtree(str(temp_dir), ignore_errors=True)
-                except Exception:
-                    pass
+                _shutil_mod.rmtree(str(temp_dir), ignore_errors=True)
 
 
 @dataclass
@@ -1987,7 +1982,12 @@ def add_context_menu(widget) -> None:
             menu.grab_release()
 
     widget.bind("<Button-3>", show_menu)
-    widget.bind("<Control-a>", lambda e: widget.event_generate("<<SelectAll>>"))
+
+    def select_all(_event):
+        widget.event_generate("<<SelectAll>>")
+        return "break"  # otherwise Tk's own Ctrl+A moves the cursor and clears the selection
+
+    widget.bind("<Control-a>", select_all)
 
 
 def make_validated_entry(parent, textvariable, validator="int", width=8, **kwargs):
@@ -2742,11 +2742,32 @@ class SynthesisCoordinator:
 
 
 class AudioPlayer:
+    """Plays audio files, one at a time.
+
+    A read-aloud *session* spans many short files, including the quiet moments
+    while the next one is prepared, so pausing holds until the person resumes.
+    """
+
     def __init__(self, log: Callable[[str], None]) -> None:
         self._log = log
         self._ready = False
         self._paused = False
         self._active = False
+        self._session: object | None = None
+        self._playback = 0
+        self._lock = threading.RLock()
+
+    def begin_session(self, session: object) -> None:
+        with self._lock:
+            self._session = session
+            self._paused = False
+
+    def end_session(self, session: object) -> None:
+        """End ``session`` unless a newer one has already taken over."""
+        with self._lock:
+            if self._session is session:
+                self._session = None
+                self._paused = False
 
     def ensure_ready(self) -> None:
         if self._ready:
@@ -2765,68 +2786,90 @@ class AudioPlayer:
         self._ready = True
 
     def play(self, path: Path) -> None:
+        with self._lock:
+            self._paused = False
+            self._start(path)
+
+    def _start(self, path: Path) -> int:
+        """Begin playing ``path``; returns a number identifying this playback."""
         self.ensure_ready()
         import pygame
 
-        self._paused = False
-        self._active = True
         pygame.mixer.music.load(str(path))
         pygame.mixer.music.play()
+        self._active = True
+        self._playback += 1
         self._log(f"Playing audio: {path.name}")
+        return self._playback
 
     def play_blocking(self, path: Path, stop_event: threading.Event) -> None:
-        self.play(path)
-        import pygame
-
-        try:
-            while True:
-                if stop_event.is_set():
-                    pygame.mixer.music.stop()
-                    return
-                if self._paused:
-                    time.sleep(0.05)
-                    continue
-                if not pygame.mixer.music.get_busy():
-                    return
-                time.sleep(0.05)
-        finally:
-            self._paused = False
-            self._active = False
-
-    def pause(self) -> None:
-        if not self._active:
-            return
         self.ensure_ready()
         import pygame
 
-        pygame.mixer.music.pause()
-        self._paused = True
+        while True:
+            with self._lock:
+                if stop_event.is_set():
+                    return
+                if not self._paused:
+                    playback = self._start(path)
+                    break
+            time.sleep(0.05)
+        try:
+            while True:
+                with self._lock:
+                    if self._playback != playback:  # something newer is playing; leave it alone
+                        return
+                    if stop_event.is_set():
+                        pygame.mixer.music.stop()
+                        return
+                    if not self._paused and not pygame.mixer.music.get_busy():
+                        return
+                time.sleep(0.05)
+        finally:
+            with self._lock:
+                if self._playback == playback:
+                    self._active = False
+                    if self._session is None:
+                        self._paused = False
+
+    def pause(self) -> None:
+        with self._lock:
+            if not self.is_active():
+                return
+            if self._active:
+                import pygame
+
+                pygame.mixer.music.pause()
+            self._paused = True
         self._log("Playback paused.")
 
     def resume(self) -> None:
-        if not self._active:
-            return
-        self.ensure_ready()
-        import pygame
+        with self._lock:
+            if not self.is_active():
+                return
+            if self._active:
+                import pygame
 
-        pygame.mixer.music.unpause()
-        self._paused = False
+                pygame.mixer.music.unpause()
+            self._paused = False
         self._log("Playback resumed.")
 
     def stop(self, quiet: bool = False) -> None:
-        if not self._ready:
-            return
-        import pygame
+        with self._lock:
+            was_active = self.is_active()
+            if self._ready:
+                import pygame
 
-        was_active = self._active
-        pygame.mixer.music.stop()
-        self._paused = False
-        self._active = False
+                pygame.mixer.music.stop()
+            self._session = None
+            self._paused = False
+            self._active = False
         if was_active and not quiet:
             self._log("Playback stopped.")
 
     def is_active(self) -> bool:
-        return self._active
+        """True while a file plays or a read-aloud session is under way."""
+        return self._active or self._session is not None
 
     def is_paused(self) -> bool:
         return self._paused
@@ -5874,10 +5917,8 @@ class App:
 
     def save_audio_as(self) -> None:
         """Pick output file and generate audio."""
-        self.pick_output_file()
-        if self.output_file.get().strip():
-            self._mark_text_clean()
-        self.start_generation()
+        if self.pick_output_file():
+            self.start_generation()
 
     def export_log(self) -> None:
         """Export the status log to a file."""
@@ -6238,7 +6279,11 @@ class App:
         if path:
             self.speaker_wav.set(path)
 
-    def pick_output_file(self) -> None:
+    # The exact path the person agreed to in the save dialog, good for one run.
+    _replaceable_output: Path | None = None
+
+    def pick_output_file(self) -> bool:
+        """Ask where to save the audio; returns False when the dialog is cancelled."""
         # Use saved default format to determine initial extension
         default_format = self.settings.get("audio", {}).get("default_format", "MP3")
         ext_map = {"MP3": ".mp3", "OGG": ".ogg", "WAV": ".wav"}
@@ -6258,9 +6303,36 @@ class App:
             ],
             initialfile=initial_file,
         )
-        if path:
-            self.output_file.set(path)
-            self._mark_text_clean()
+        if not path:
+            return False
+        self.output_file.set(path)
+        self._replaceable_output = Path(path)
+        self._remember_output_folder(Path(path).parent)
+        return True
+
+    def _remember_output_folder(self, folder: Path) -> None:
+        if not self.settings.get("general", {}).get("auto_save_output_folder", True):
+            return
+        paths = self.settings.setdefault("paths", {})
+        if paths.get("output_folder") == str(folder):
+            return
+        paths["output_folder"] = str(folder)
+        try:
+            save_app_settings(self.settings)
+        except OSError as exc:
+            self.enqueue_log(f"The output folder could not be remembered for next time: {exc}")
+
+    def _claim_output_path(self, requested: Path) -> Path:
+        """Replace a file only if it was just chosen in the save dialog; otherwise pick a free name."""
+        replaceable, self._replaceable_output = self._replaceable_output, None
+        if requested == replaceable:
+            return requested
+        output = unique_output_path(requested)
+        if output != requested:
+            self.enqueue_log(
+                f"{requested.name} already exists and stays as it is. This audio will be saved as {output.name}."
+            )
+        return output
 
     def open_voice_wizard(self) -> None:
         if self.voice_wizard is not None and self.voice_wizard.window.winfo_exists():
@@ -6280,15 +6352,12 @@ class App:
         if self.dub_wizard is not None:
             try:
                 if self.dub_wizard.window.winfo_exists():
-                    try:
-                        self.dub_wizard.window.deiconify()
-                    except Exception:
-                        pass
+                    self.dub_wizard.window.deiconify()
                     self.dub_wizard.window.lift()
                     self.dub_wizard.window.focus_force()
                     return
-            except Exception:
-                pass
+            except TclError:
+                self.dub_wizard = None  # the earlier window is gone; open a new one
         try:
             from dubbing.ui_wizard import DubbingWizard
         except Exception as exc:
@@ -6298,15 +6367,13 @@ class App:
                 "For full dubbing install: ./setup.sh --with-dubbing",
             )
             return
+        from dubbing import dub_language_code
+
         self.dub_wizard = DubbingWizard(self)
-        try:
-            from dubbing import dub_language_code as _dub_code
-            self.settings.setdefault("dubbing", {}).update({
-                "source_lang": _dub_code(self.dub_wizard.source_lang.get()),
-                "target_lang": _dub_code(self.dub_wizard.target_lang.get()),
-            })
-        except Exception:
-            pass
+        self.settings.setdefault("dubbing", {}).update({
+            "source_lang": dub_language_code(self.dub_wizard.source_lang.get()),
+            "target_lang": dub_language_code(self.dub_wizard.target_lang.get()),
+        })
 
     def show_dubbing_guide(self) -> None:
         show_info(
@@ -6334,7 +6401,7 @@ class App:
             return
         self.lang_learning_wizard = LanguageLearningWizard(self)
 
-    def open_path_in_system(self, path: Path) -> None:  # pragma: no cover
+    def open_path_in_system(self, path: Path) -> None:
         if sys.platform.startswith("win"):
             os.startfile(str(path))
             return
@@ -6437,10 +6504,10 @@ class App:
         self, result: Path | None, error: str | None = None, *, cancelled: bool = False
     ) -> None:
         self._set_generation_active(False)
-        if hasattr(self, "generation_cancel_button"):
-            self.generation_cancel_button.configure(state="disabled")
         if self.generation_modal is None or not self.generation_modal.winfo_exists() or self.generation_progress is None:
             return
+        if hasattr(self, "generation_cancel_button"):
+            self.generation_cancel_button.configure(state="disabled")
 
         if cancelled:
             self.generation_progress["value"] = 0
@@ -6495,6 +6562,9 @@ class App:
                 break
             except UnicodeDecodeError:
                 continue
+            except OSError as exc:
+                show_error(self.root, "File not opened", f"This file could not be read: {exc}")
+                return
         if content is None:
             show_error(self.root, "Decode failed", f"Could not decode {path}. Tried: UTF-8, CP1252, Latin-1")
             return
@@ -6664,6 +6734,7 @@ class App:
             if any(self.service.resolve_engine(item_request) == ENGINE_XTTS for _item, item_request in requests):
                 if not self.ensure_xtts_license_acceptance():
                     return
+            request = replace(request, output_file=self._claim_output_path(request.output_file))
             self.enqueue_log("Starting bilingual synthesis job.")
             self.generation_cancel_event = threading.Event()
             self.show_generation_modal(request.output_file)
@@ -6679,6 +6750,7 @@ class App:
         if self.service.resolve_engine(request) == ENGINE_XTTS and not self.ensure_xtts_license_acceptance():
             return
 
+        request = replace(request, output_file=self._claim_output_path(request.output_file))
         self.enqueue_log("Starting synthesis job.")
         self.generation_cancel_event = threading.Event()
         self.show_generation_modal(request.output_file)
@@ -6718,6 +6790,7 @@ class App:
             self.player.stop(quiet=True)
             self.cleanup_preview_files()
             self.preview_stop_event = threading.Event()
+            self.player.begin_session(self.preview_stop_event)
             job_id = self.preview_job_id
             self.enqueue_log("Preparing bilingual read-aloud preview.")
             self.preview_worker = threading.Thread(
@@ -6737,6 +6810,7 @@ class App:
         self.player.stop(quiet=True)
         self.cleanup_preview_files()
         self.preview_stop_event = threading.Event()
+        self.player.begin_session(self.preview_stop_event)
         job_id = self.preview_job_id
         if reason == "click_jump":
             self.enqueue_log("Jumping read aloud to clicked word.")
@@ -6751,6 +6825,20 @@ class App:
         )
         self.preview_worker.start()
         self.update_playback_toggle_label()
+
+    def _play_preview(
+        self,
+        segment: AudioSegment,
+        preview_path: Path,
+        preview_paths: list[Path],
+        stop_event: threading.Event,
+    ) -> None:
+        if segment.duration_seconds == 0:
+            return  # text such as "..." has nothing to say
+        preview_paths.append(preview_path)
+        export_audio_segment(segment, preview_path)
+        self.root.after(0, self.update_playback_toggle_label)
+        self.player.play_blocking(preview_path, stop_event)
 
     def run_read_aloud(
         self,
@@ -6768,10 +6856,9 @@ class App:
 
                 self.root.after(0, lambda offset=chunk.start: self.highlight_read_aloud_line(offset))
                 preview_path = preview_dir / f"read-aloud-preview-{job_id}-{index}.wav"
-                preview_paths.append(preview_path)
-                export_audio_segment(segment, preview_path)
-                self.root.after(0, lambda: self.set_playback_controls_active(True))
-                self.player.play_blocking(preview_path, stop_event)
+                self._play_preview(segment, preview_path, preview_paths, stop_event)
+            if not preview_paths and not stop_event.is_set():
+                self.enqueue_log("There was nothing to read aloud here. Words or numbers can be spoken.")
         except MissingDependencyError as exc:
             self.enqueue_log(f"Error: {exc}")
             self.root.after(0, lambda e=exc: self._show_missing_dependency(e.package, e.install_cmd, e.extra))
@@ -6783,6 +6870,7 @@ class App:
             error_message = str(exc)
             self.root.after(0, lambda message=error_message: show_error(self.root, "Read aloud failed", message))
         finally:
+            self.player.end_session(stop_event)
             if preview_paths:
                 self.root.after(750, lambda paths=tuple(preview_paths): self.cleanup_preview_files(paths))
             if job_id == self.preview_job_id:
@@ -6808,10 +6896,7 @@ class App:
                         break
                     preview_index += 1
                     preview_path = preview_dir / f"read-aloud-preview-{job_id}-{preview_index}.wav"
-                    preview_paths.append(preview_path)
-                    export_audio_segment(segment, preview_path)
-                    self.root.after(0, lambda: self.set_playback_controls_active(True))
-                    self.player.play_blocking(preview_path, stop_event)
+                    self._play_preview(segment, preview_path, preview_paths, stop_event)
                 if stop_event.is_set() or job_id != self.preview_job_id:
                     break
                 if item.pause_after_ms:
@@ -6828,6 +6913,7 @@ class App:
             self.enqueue_log(f"Error: {exc}")
             self.root.after(0, lambda message=str(exc): show_error(self.root, "Read aloud failed", message))
         finally:
+            self.player.end_session(stop_event)
             if preview_paths:
                 self.root.after(750, lambda paths=tuple(preview_paths): self.cleanup_preview_files(paths))
             if job_id == self.preview_job_id:
@@ -6875,8 +6961,7 @@ class App:
         paused = bool(self.player.is_paused())
         self.pause_playback_button.configure(state="normal" if active and not paused else "disabled")
         self.resume_playback_button.configure(state="normal" if active and paused else "disabled")
-        worker_running = self.preview_worker and self.preview_worker.is_alive() and not self.preview_stop_event.is_set()
-        self.stop_playback_button.configure(state="normal" if active or worker_running else "disabled")
+        self.stop_playback_button.configure(state="normal" if active else "disabled")
 
     def set_playback_controls_active(self, active: bool) -> None:
         if not hasattr(self, "pause_playback_button"):
@@ -6891,7 +6976,8 @@ class App:
         return self.text.get("1.0", "end-1c")
 
     def text_index_to_offset(self, index: str) -> int:
-        return int(self.text.count("1.0", index, "chars")[0])
+        # Text.count() returns None for an empty range and counts an emoji as two.
+        return len(self.text.get("1.0", index))
 
     def offset_to_text_index(self, offset: int) -> str:
         return f"1.0 + {offset} chars"
@@ -7037,9 +7123,7 @@ class App:
             self.root.after(0, lambda message=error_message: self.finish_generation_modal(None, error=message))
             return
 
-        if self.generation_cancel_event.is_set():
-            self.root.after(0, lambda: self.finish_generation_modal(None, cancelled=True))
-            return
+        # A cancel that arrives while saving comes too late: the file is complete, so say so.
         self.enqueue_log(f"Saved audio: {result}")
         self.root.after(0, lambda path=result: self.finish_generation_modal(path))
 
@@ -7095,9 +7179,7 @@ class App:
             self.enqueue_log(f"Error: {exc}")
             self.root.after(0, lambda message=str(exc): self.finish_generation_modal(None, error=message))
             return
-        if self.generation_cancel_event.is_set():
-            self.root.after(0, lambda: self.finish_generation_modal(None, cancelled=True))
-            return
+        # A cancel that arrives while saving comes too late: the file is complete, so say so.
         self.enqueue_log(f"Saved audio: {output_file}")
         self.root.after(0, lambda: self.finish_generation_modal(output_file))
 
