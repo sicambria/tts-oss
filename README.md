@@ -99,6 +99,9 @@ Menus open with Alt and the underlined letter.
 samples, download, set a default, and remove voices you no longer need. The three
 bundled voices always stay. [Browse samples online](https://rhasspy.github.io/piper-samples/).
 
+XTTS can also read Japanese once its optional text packages are installed:
+`.venv/bin/pip install cutlet unidic-lite`. Japanese appears in the language list after a restart.
+
 ### Voice cloning
 
 Add a reference recording in the options panel. A clean 6 to 15 second recording of one

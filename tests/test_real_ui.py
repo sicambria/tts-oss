@@ -306,3 +306,15 @@ def test_retry_after_installing_a_package_starts_generation_again(real_app, monk
     monkeypatch.setattr(real_app.app, "start_generation", lambda: started.append(1))
     real_app.app._retry_after_missing_dep("TTS")
     assert started
+
+
+def test_a_repaired_settings_file_is_mentioned_at_start(real_app, monkeypatch):
+    shown = []
+    monkeypatch.setattr(app_module.messagebox, "showinfo", lambda _title, message, **_: shown.append(message))
+    app_module.APP_SETTINGS_PATH.write_text("{broken", encoding="utf-8")
+    real_app.app.settings = app_module.load_app_settings()
+    real_app.app._show_settings_notice()
+    assert len(shown) == 1 and "could not be read" in shown[0]
+    app_module.load_app_settings()
+    real_app.app._show_settings_notice()
+    assert len(shown) == 1

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-import importlib
+import importlib.util
 import json
 import locale
+import logging
 import os
 import queue
 import re
@@ -12,9 +13,11 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import warnings
 import webbrowser
 from collections.abc import Collection
+from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import replace
 from enum import Enum
@@ -39,6 +42,7 @@ from tkinter import IntVar
 from tkinter import Menu
 from tkinter import PhotoImage
 from tkinter import StringVar
+from tkinter import TclError
 from tkinter import Text
 from tkinter import Tk
 from tkinter import Toplevel
@@ -47,6 +51,7 @@ from tkinter import messagebox
 from tkinter import ttk
 
 from pydub import AudioSegment
+from pydub.exceptions import CouldntEncodeError
 
 from ui_icons import icon_png
 
@@ -60,44 +65,67 @@ ENGINE_POCKET = "Pocket TTS"
 POCKET_DEFAULT_VOICE = "alba"
 POCKET_VOICE_DIR = Path.cwd() / "voices" / "pocket"
 LANGUAGE_PRACTICE_MODULE_DIR = Path(__file__).resolve().parent / "modules" / "language-practice"
-# XTTS v2 built-in speaker names (from Coqui TTS)
+# XTTS v2 built-in speakers. These are the exact keys of the speakers_xtts.pth file
+# that ships with the model; any other spelling is unknown to it.
 XTTS_BUILTIN_SPEAKERS = [
     "Ana Florence",
-    "Andrew",
-    "Annmarie",
-    "Asya",
-    "Brenda",
-    "Camilla",
-    "Clara",
-    "Craig",
-    "Daisy",
-    "Eleanor",
-    "Elias",
-    "Elliot",
-    "Eric",
-    "Ethan",
-    "Frederick",
-    "Gigi",
-    "Graham",
-    "Helena",
-    "Iara",
-    "Jade",
-    "John",
-    "Lily",
-    "Mara",
-    "Mason",
-    "Mia",
-    "Morgan",
-    "Nadine",
-    "Patricia",
-    "Ryan",
-    "Sabrina",
-    "Sam",
-    "Sarah",
-    "Sienna",
-    "Thomas",
-    "Victor",
-    "Xenia",
+    "Aaron Dreschner",
+    "Abrahan Mack",
+    "Adde Michal",
+    "Alexandra Hisakawa",
+    "Alison Dietlinde",
+    "Alma María",
+    "Andrew Chipper",
+    "Annmarie Nele",
+    "Asya Anara",
+    "Badr Odhiambo",
+    "Baldur Sanjin",
+    "Barbora MacLean",
+    "Brenda Stern",
+    "Camilla Holmström",
+    "Chandra MacFarland",
+    "Claribel Dervla",
+    "Craig Gutsy",
+    "Daisy Studious",
+    "Damien Black",
+    "Damjan Chapman",
+    "Dionisio Schuyler",
+    "Eugenio Mataracı",
+    "Ferran Simen",
+    "Filip Traverse",
+    "Gilberto Mathias",
+    "Gitta Nikolina",
+    "Gracie Wise",
+    "Henriette Usha",
+    "Ige Behringer",
+    "Ilkin Urbano",
+    "Kazuhiko Atallah",
+    "Kumar Dahl",
+    "Lidiya Szekeres",
+    "Lilya Stainthorpe",
+    "Ludvig Milivoj",
+    "Luis Moray",
+    "Maja Ruoho",
+    "Marcos Rudaski",
+    "Narelle Moon",
+    "Nova Hogarth",
+    "Rosemary Okafor",
+    "Royston Min",
+    "Sofia Hellen",
+    "Suad Qasim",
+    "Szofi Granger",
+    "Tammie Ema",
+    "Tammy Grit",
+    "Tanja Adelina",
+    "Torcull Diarmuid",
+    "Uta Obando",
+    "Viktor Eka",
+    "Viktor Menelaos",
+    "Vjollca Johnnie",
+    "Wulf Carlevaro",
+    "Xavier Hayasaka",
+    "Zacharie Aimilios",
+    "Zofija Kendrick",
 ]
 POCKET_LANG_MAP: dict[str, str] = {
     "en": "english",
@@ -171,7 +199,7 @@ ENGINE_SUMMARIES: dict[str, str] = {
         "add more with the + button. No voice cloning."
     ),
     ENGINE_XTTS: (
-        f"Highest quality, {len(XTTS_LANGUAGES)} languages. Pick a built-in speaker, or clone a "
+        f"Highest quality, up to {len(XTTS_LANGUAGES)} languages. Pick a built-in speaker, or clone a "
         "voice from a recording. Large download, slower on CPU."
     ),
     ENGINE_POCKET: (
@@ -937,6 +965,34 @@ _ABBREVIATIONS = frozenset({"mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.", 
 _CLOSING_QUOTES_OR_BRACKETS = "\"'”’)]}"
 
 
+# Sentence and clause endings of scripts that are written without spaces.
+_DENSE_SENTENCE_ENDS = "。！？｡"
+_DENSE_CLAUSE_ENDS = "，、；："
+_DENSE_SCRIPT = re.compile(r"[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]")
+
+
+def _chunk_tokens(text: str, max_chars: int) -> list[re.Match[str]]:
+    """Words of ``text``, dividing Chinese and Japanese runs longer than ``max_chars``.
+
+    Those scripts put no spaces between sentences, so a whole page can be one
+    "word". Such runs break after a sentence, else a clause, else at the limit.
+    """
+    room = max(1, max_chars - 4)
+    closing = re.escape(_CLOSING_QUOTES_OR_BRACKETS + "」』）")
+    piece = re.compile(
+        rf"[^{_DENSE_SENTENCE_ENDS}]{{1,{room}}}[{_DENSE_SENTENCE_ENDS}][{closing}]{{0,3}}"
+        rf"|.{{1,{room}}}[{_DENSE_CLAUSE_ENDS}]"
+        rf"|.{{1,{max_chars}}}"
+    )
+    tokens: list[re.Match[str]] = []
+    for word in re.finditer(r"\S+", text):
+        if word.end() - word.start() <= max_chars or not _DENSE_SCRIPT.search(word.group()):
+            tokens.append(word)
+        else:
+            tokens.extend(piece.finditer(text, word.start(), word.end()))
+    return tokens
+
+
 def find_word_start_offset(text: str, offset: int) -> int | None:
     clamped = max(0, min(offset, len(text)))
     for match in re.finditer(r"\S+", text):
@@ -948,6 +1004,8 @@ def find_word_start_offset(text: str, offset: int) -> int | None:
 
 
 def _ends_at_terminal_boundary(text: str, match: re.Match[str]) -> bool:
+    if match.group().rstrip(_CLOSING_QUOTES_OR_BRACKETS + "」』）").endswith(tuple(_DENSE_SENTENCE_ENDS)):
+        return True
     if match.end() < len(text) and not text[match.end()].isspace():
         return False
 
@@ -992,7 +1050,7 @@ def chunk_text_with_offsets(
     max_chars: int = MAX_CHARS_PER_CHUNK,
     start_offset: int = 0,
 ) -> list[TextChunk]:
-    matches = list(re.finditer(r"\S+", text))
+    matches = _chunk_tokens(text, max_chars)
     if not matches:
         return []
 
@@ -1065,13 +1123,27 @@ def output_format_for_path(path: Path) -> str:
     return suffix[1:]
 
 
+@contextmanager
+def replacing_file(target: Path):
+    """Yield a temporary sibling that becomes ``target`` only when the block succeeds.
+
+    An interrupted or failed write therefore never damages a file already there.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(f".tts-{uuid.uuid4().hex}.part")
+    try:
+        yield partial
+        partial.replace(target)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
 def export_audio_segment(
     audio: AudioSegment,
     output_file: Path,
     bitrate: str | None = None,
     quality_params: list[str] | None = None,
 ) -> None:
-    output_file.parent.mkdir(parents=True, exist_ok=True)
     output_format = output_format_for_path(output_file)
     export_kwargs: dict[str, object] = {"format": output_format}
 
@@ -1092,18 +1164,21 @@ def export_audio_segment(
         target_rate = native_rate if native_rate in common_rates else 44100
         export_kwargs["parameters"] = ["-ar", str(target_rate)]
 
-    audio.export(output_file, **export_kwargs)
+    with replacing_file(output_file) as partial:
+        # pydub hands back the open file; close it so Windows allows the rename.
+        audio.export(partial, **export_kwargs).close()
 
 
 def export_wav_fallback(audio: AudioSegment, output_file: Path) -> None:
     """Write WAV using pure Python wave module as a fallback when ffmpeg is unavailable."""
-    output_file.parent.mkdir(parents=True, exist_ok=True)
     import wave
-    with wave.open(str(output_file), "wb") as wf:
-        wf.setnchannels(audio.channels)
-        wf.setsampwidth(audio.sample_width)
-        wf.setframerate(audio.frame_rate)
-        wf.writeframes(audio.raw_data)
+
+    with replacing_file(output_file) as partial:
+        with wave.open(str(partial), "wb") as wf:
+            wf.setnchannels(audio.channels)
+            wf.setsampwidth(audio.sample_width)
+            wf.setframerate(audio.frame_rate)
+            wf.writeframes(audio.raw_data)
 
 
 def export_audio_with_fallback(
@@ -1116,16 +1191,15 @@ def export_audio_with_fallback(
     output_format = output_format_for_path(output_file)
     try:
         export_audio_segment(audio, output_file, bitrate, quality_params)
-    except Exception as exc:
-        if output_format in {"mp3", "ogg"}:
-            # Try WAV fallback
-            wav_path = output_file.with_suffix(".wav")
-            export_wav_fallback(audio, wav_path)
-            raise RuntimeError(
-                f"MP3/OGG export failed (ffmpeg issue: {exc}). "
-                f"Fell back to WAV: {wav_path}"
-            ) from exc
-        raise
+    except (CouldntEncodeError, OSError) as exc:
+        if output_format not in {"mp3", "ogg"}:
+            raise
+        wav_path = unique_output_path(output_file.with_suffix(".wav"))
+        export_wav_fallback(audio, wav_path)
+        raise RuntimeError(
+            f"The {output_format.upper()} file could not be created, so your audio was saved "
+            f"as WAV instead: {wav_path}. (Details: {exc})"
+        ) from exc
 
 
 def mp3_sample_rate_for_bitrate(bitrate: str) -> int:
@@ -1155,6 +1229,79 @@ def audio_export_options(settings: dict, output_file: Path) -> dict[str, list[st
         preset = OGG_QUALITY_PRESETS.get(str(label), OGG_QUALITY_PRESETS["High (q5)"])
         return {"quality_params": preset["quality_params"]}
     return {}
+
+
+_HTML_HEADINGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
+_HTML_BLOCKS = frozenset({
+    "address", "article", "aside", "blockquote", "body", "caption", "dd", "details", "div", "dl", "dt",
+    "fieldset", "figcaption", "figure", "footer", "form", "header", "hr", "html", "li", "main", "nav",
+    "ol", "p", "pre", "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
+})
+_HTML_IGNORED = frozenset({"head", "script", "style", "template", "title"})
+_HTML_LINE_BREAK = "\u2028"
+
+
+def html_text_blocks(markup: bytes | str) -> list[tuple[int | None, str]]:
+    """Return ``(heading level or None, text)`` for each block of an HTML page.
+
+    Only block elements separate text, so inline markup such as ``H<b>e</b>llo``
+    never breaks a word apart.
+    """
+    from bs4 import BeautifulSoup
+    from bs4 import NavigableString
+    from bs4 import Tag
+
+    blocks: list[tuple[int | None, str]] = []
+    pending: list[str] = []
+
+    def flush(level: int | None = None) -> None:
+        lines = (" ".join(line.split()) for line in "".join(pending).split(_HTML_LINE_BREAK))
+        text = "\n".join(line for line in lines if line)
+        pending.clear()
+        if text:
+            blocks.append((level, text))
+
+    def walk(node: Tag, level: int | None) -> None:
+        for child in node.children:
+            if isinstance(child, Tag):
+                if child.name in _HTML_IGNORED:
+                    continue
+                if child.name == "br":
+                    pending.append(_HTML_LINE_BREAK)
+                elif child.name in _HTML_HEADINGS or child.name in _HTML_BLOCKS:
+                    flush(level)
+                    child_level = _HTML_HEADINGS.get(child.name, level)
+                    walk(child, child_level)
+                    flush(child_level)
+                else:
+                    walk(child, level)
+            elif type(child) is NavigableString:  # comments and doctypes are subclasses
+                # split() below also splits on U+2028, so drop any that is in the source.
+                pending.append(str(child).replace(_HTML_LINE_BREAK, " "))
+
+    walk(BeautifulSoup(markup, "html.parser"), None)
+    flush()
+    return blocks
+
+
+def chapters_from_blocks(
+    blocks: list[tuple[int | None, str]], max_level: int | None
+) -> list[tuple[str, str]]:
+    """Group ordered text blocks into chapters, starting one at each heading up to ``max_level``."""
+    chapters: list[tuple[str, str]] = []
+    title = ""
+    content: list[str] = []
+    for level, text in blocks:
+        if level is not None and (max_level is None or level <= max_level):
+            if content:
+                chapters.append((title, "\n\n".join(content)))
+            title = " ".join(text.split())
+            content = []
+        else:
+            content.append(text)
+    if content:
+        chapters.append((title, "\n\n".join(content)))
+    return chapters
 
 
 class DocumentExtractor:
@@ -1244,25 +1391,57 @@ class DocumentExtractor:
             import docx
         except ImportError:
             raise RuntimeError("python-docx not installed. Run: pip install python-docx")
-        doc = docx.Document(str(filepath))
-        paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
-        return "\n\n".join(paragraphs)
+        blocks = DocumentExtractor._docx_blocks(docx.Document(str(filepath)))
+        return "\n\n".join(text for _level, text in blocks)
+
+    @staticmethod
+    def _docx_blocks(container) -> list[tuple[int | None, str]]:
+        """Paragraphs and table cells of a DOCX document (or cell), in reading order."""
+        from docx.table import Table
+
+        blocks: list[tuple[int | None, str]] = []
+        for item in container.iter_inner_content():
+            if isinstance(item, Table):
+                seen = set()
+                for row in item.rows:
+                    for cell in row.cells:
+                        if cell._tc not in seen:  # merged cells are reported once per column
+                            seen.add(cell._tc)
+                            blocks.extend(DocumentExtractor._docx_blocks(cell))
+            else:
+                text = item.text.strip()
+                if text:
+                    style_name = item.style.name if item.style else ""
+                    blocks.append((DocumentExtractor._heading_level_from_style(style_name), text))
+        return blocks
 
     @staticmethod
     def _extract_odt(filepath: Path) -> str:
+        return "\n\n".join(text for _level, text in DocumentExtractor._odt_blocks(filepath))
+
+    @staticmethod
+    def _odt_blocks(filepath: Path) -> list[tuple[int | None, str]]:
+        """Headings and paragraphs of an ODT file in reading order, including lists and tables."""
         try:
             from odf import teletype
-            from odf import text as odf_text
             from odf.opendocument import load
         except ImportError:
             raise RuntimeError("odfpy not installed. Run: pip install odfpy")
-        doc = load(str(filepath))
-        paragraphs = []
-        for elem in doc.getElementsByType(odf_text.P):
-            content = teletype.extractText(elem).strip()
-            if content:
-                paragraphs.append(content)
-        return "\n\n".join(paragraphs)
+        blocks: list[tuple[int | None, str]] = []
+
+        def walk(node) -> None:
+            for child in node.childNodes:
+                tag = getattr(child, "tagName", "")
+                if tag in ("text:h", "text:p"):
+                    text = teletype.extractText(child).strip()
+                    if text:
+                        level = int(child.getAttribute("outlinelevel") or "1") if tag == "text:h" else None
+                        blocks.append((level, text))
+                elif tag != "text:tracked-changes":  # holds text the author deleted
+                    walk(child)
+
+        walk(load(str(filepath)).text)
+        return blocks
 
     @staticmethod
     def _extract_pdf(filepath: Path, from_page: int | None = None, to_page: int | None = None) -> str:
@@ -1284,21 +1463,28 @@ class DocumentExtractor:
 
     @staticmethod
     def _extract_epub(filepath: Path) -> str:
+        return "\n\n".join(text for _level, text in DocumentExtractor._epub_blocks(filepath))
+
+    @staticmethod
+    def _epub_blocks(filepath: Path) -> list[tuple[int | None, str]]:
+        """Text blocks of an EPUB in the book's own reading order (its spine)."""
         try:
+            import bs4  # noqa: F401 - checked here so the message names both packages
             import ebooklib
-            from bs4 import BeautifulSoup
             from ebooklib import epub
         except ImportError:
             raise RuntimeError("ebooklib and/or beautifulsoup4 not installed. Run: pip install ebooklib beautifulsoup4")
         book = epub.read_epub(str(filepath))
-        chapters = []
-        for item in book.get_items_of_type(ebooklib.ITEM_DOCUMENT):
-            soup = BeautifulSoup(item.get_content(), "html.parser")
-            text = soup.get_text(separator="\n")
-            text = re.sub(r"\n{3,}", "\n\n", text)
-            if text.strip():
-                chapters.append(text.strip())
-        return "\n\n".join(chapters)
+        idrefs = [entry[0] if isinstance(entry, tuple) else entry for entry in book.spine]
+        in_order = [book.get_item_with_id(idref) for idref in idrefs]
+        pages = [item for item in in_order if item is not None and item.get_type() == ebooklib.ITEM_DOCUMENT]
+        if not pages:
+            pages = list(book.get_items_of_type(ebooklib.ITEM_DOCUMENT))
+        blocks: list[tuple[int | None, str]] = []
+        for item in pages:
+            if not isinstance(item, epub.EpubNav):
+                blocks.extend(html_text_blocks(item.get_content()))
+        return blocks
 
     @staticmethod
     def _extract_mobi(filepath: Path) -> str:
@@ -1318,15 +1504,13 @@ class DocumentExtractor:
                 text = DocumentExtractor._extract_epub(extracted)
             elif extracted.suffix.lower() == ".html":
                 try:
-                    from bs4 import BeautifulSoup
+                    blocks = html_text_blocks(extracted.read_text(encoding="utf-8", errors="replace"))
                 except ImportError:
                     raise RuntimeError(
                         "beautifulsoup4 not installed for MOBI HTML extraction. "
                         "Run: pip install beautifulsoup4"
                     )
-                soup = BeautifulSoup(extracted.read_text(encoding="utf-8", errors="replace"), "html.parser")
-                text = soup.get_text(separator="\n")
-                text = re.sub(r"\n{3,}", "\n\n", text)
+                text = "\n\n".join(block for _level, block in blocks)
             else:
                 text = extracted.read_text(encoding="utf-8", errors="replace")
 
@@ -1339,10 +1523,7 @@ class DocumentExtractor:
             raise RuntimeError(f"MOBI extraction failed: {exc}") from exc
         finally:
             if temp_dir is not None:
-                try:
-                    _shutil_mod.rmtree(str(temp_dir), ignore_errors=True)
-                except Exception:
-                    pass
+                _shutil_mod.rmtree(str(temp_dir), ignore_errors=True)
 
     @staticmethod
     def extract_chapters(
@@ -1391,98 +1572,17 @@ class DocumentExtractor:
             import docx
         except ImportError:
             raise RuntimeError("python-docx not installed. Run: pip install python-docx")
-        doc = docx.Document(str(filepath))
+        blocks = DocumentExtractor._docx_blocks(docx.Document(str(filepath)))
         max_level = DocumentExtractor._heading_level_for_setting(min_level)
-
-        chapters: list[tuple[str, str]] = []
-        current_title = ""
-        current_content: list[str] = []
-
-        for p in doc.paragraphs:
-            heading_level = DocumentExtractor._heading_level_from_style(p.style.name if p.style else "")
-            text = p.text.strip()
-            if not text:
-                continue
-
-            if heading_level is not None and (max_level is None or heading_level <= max_level):
-                if current_content:
-                    chapters.append((current_title, "\n\n".join(current_content)))
-                current_title = text
-                current_content = []
-            else:
-                current_content.append(text)
-
-        if current_content:
-            chapters.append((current_title, "\n\n".join(current_content)))
-
-        if not chapters:
-            return [("", DocumentExtractor._extract_docx(filepath))]
-
-        return chapters
+        chapters = chapters_from_blocks(blocks, max_level)
+        return chapters or [("", "\n\n".join(text for _level, text in blocks))]
 
     @staticmethod
     def _extract_odt_chapters(filepath: Path, min_level: str = "all") -> list[tuple[str, str]]:
-        try:
-            from odf import teletype
-            from odf.opendocument import load
-        except ImportError:
-            raise RuntimeError("odfpy not installed. Run: pip install odfpy")
-        doc = load(str(filepath))
+        blocks = DocumentExtractor._odt_blocks(filepath)
         max_level = DocumentExtractor._heading_level_for_setting(min_level)
-
-        chapters: list[tuple[str, str]] = []
-        current_title = ""
-        current_content: list[str] = []
-
-        body = getattr(doc, "body", None)
-        if body is None:
-            return [("", DocumentExtractor._extract_odt(filepath))]
-
-        children = getattr(body, "childNodes", [])
-        if not children:
-            return [("", DocumentExtractor._extract_odt(filepath))]
-
-        text_children: list = []
-        for body_child in children:
-            tag = getattr(body_child, "tagName", "")
-            if tag in ("text:h", "text:p"):
-                text_children = children
-                break
-            nested = getattr(body_child, "childNodes", [])
-            if nested:
-                text_children = nested
-                break
-
-        if not text_children:
-            text_children = children
-
-        has_headings = False
-
-        for child in text_children:
-            tag_name = getattr(child, "tagName", "")
-            text_content = teletype.extractText(child).strip()
-
-            if tag_name == "text:h":
-                has_headings = True
-                outline_level = int(child.getAttribute("outlinelevel") or "1")
-                if max_level is None or outline_level <= max_level:
-                    if current_content:
-                        chapters.append((current_title, "\n\n".join(current_content)))
-                    current_title = text_content
-                    current_content = []
-                    continue
-                current_content.append(text_content)
-            elif tag_name == "text:p":
-                if text_content:
-                    current_content.append(text_content)
-
-        if current_content:
-            chapters.append((current_title, "\n\n".join(current_content)))
-
-        if not has_headings:
-            return [("", DocumentExtractor._extract_odt(filepath))]
-
-        return chapters
+        chapters = chapters_from_blocks(blocks, max_level)
+        return chapters or [("", "\n\n".join(text for _level, text in blocks))]
 
     @staticmethod
     def _extract_pdf_chapters(
@@ -1501,7 +1601,7 @@ class DocumentExtractor:
             chapters = DocumentExtractor._extract_pdf_chapters_from_outline(
                 reader, from_page=from_page, to_page=to_page
             )
-            if len(chapters) >= 2:
+            if sum(1 for title, _content in chapters if title) >= 2:
                 return chapters
 
         return DocumentExtractor._extract_pdf_chapters_by_pattern(filepath, from_page=from_page, to_page=to_page)
@@ -1539,21 +1639,30 @@ class DocumentExtractor:
                         page_num = reader.get_destination_page_number(item)
                     except Exception:
                         continue
-                    outline_items.append((title, page_num))
+                    if page_num is not None and page_num >= 0:
+                        outline_items.append((title, page_num))
 
         walk_outline(reader.outline)
 
         if not outline_items:
             return []
 
+        # Pages cannot be split between entries, so entries that start on the same
+        # page become one chapter carrying both titles.
+        titles_by_page: dict[int, list[str]] = {}
+        for title, page_num in outline_items:
+            titles_by_page.setdefault(page_num, []).append(title)
+        starts = sorted(titles_by_page)
+
+        sections = [("", user_start, starts[0])]  # text before the first entry, such as a preface
+        for start_page, end_page in zip(starts, [*starts[1:], total_pages]):
+            sections.append((" / ".join(titles_by_page[start_page]), start_page, end_page))
+
         chapters: list[tuple[str, str]] = []
-        for i, (title, start_page) in enumerate(outline_items):
-            end_page = outline_items[i + 1][1] if i + 1 < len(outline_items) else len(reader.pages)
-            chapter_pages = []
-            for pg in range(start_page, min(end_page, len(reader.pages))):
-                if pg in pages_text:
-                    chapter_pages.append(pages_text[pg])
-            content = "\n\n".join(chapter_pages).strip()
+        for title, start_page, end_page in sections:
+            content = "\n\n".join(
+                pages_text[page_num] for page_num in range(start_page, end_page) if page_num in pages_text
+            ).strip()
             if content:
                 chapters.append((title, content))
 
@@ -1584,75 +1693,23 @@ class DocumentExtractor:
         split_points.sort(key=lambda x: x[0])
 
         chapters: list[tuple[str, str]] = []
+        opening = full_text[:split_points[0][0]].strip()
+        if opening:
+            chapters.append(("", opening))
         for i, (pos, title) in enumerate(split_points):
             end = split_points[i + 1][0] if i + 1 < len(split_points) else len(full_text)
             content = full_text[pos:end].strip()
             if content:
                 chapters.append((title, content))
 
-        if not chapters:
-            return [("", full_text)]
-
         return chapters
 
     @staticmethod
     def _extract_epub_chapters(filepath: Path, min_level: str = "all") -> list[tuple[str, str]]:
-        try:
-            import ebooklib
-            from bs4 import BeautifulSoup
-            from ebooklib import epub
-        except ImportError:
-            raise RuntimeError("ebooklib and/or beautifulsoup4 not installed. Run: pip install ebooklib beautifulsoup4")
-        book = epub.read_epub(str(filepath))
+        blocks = DocumentExtractor._epub_blocks(filepath)
         max_level = DocumentExtractor._heading_level_for_setting(min_level)
-
-        chapters: list[tuple[str, str]] = []
-        current_title = ""
-        current_content: list[str] = []
-        has_headings = False
-
-        def _detect_level(tag_name: str) -> int | None:
-            if tag_name and tag_name.startswith("h") and len(tag_name) == 2:
-                try:
-                    return int(tag_name[1])
-                except ValueError:
-                    return None
-            return None
-
-        for item in book.get_items_of_type(ebooklib.ITEM_DOCUMENT):
-            soup = BeautifulSoup(item.get_content(), "html.parser")
-
-            for element in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p"], recursive=False):
-                tag_name = getattr(element, "name", "")
-                text_content = element.get_text(separator="\n").strip()
-                if not text_content:
-                    continue
-
-                heading_level = _detect_level(tag_name)
-                if heading_level is not None and (max_level is None or heading_level <= max_level):
-                    has_headings = True
-                    if current_content:
-                        chapters.append((current_title, "\n\n".join(current_content)))
-                    current_title = text_content
-                    current_content = []
-                else:
-                    current_content.append(text_content)
-
-            text = soup.get_text(separator="\n")
-            text = re.sub(r"\n{3,}", "\n\n", text)
-            if text.strip():
-                for elem in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6"], recursive=True):
-                    if _detect_level(getattr(elem, "name", "")):
-                        has_headings = True
-                        break
-
-        if current_content:
-            chapters.append((current_title, "\n\n".join(current_content)))
-
-        if not has_headings or not chapters:
-            return [("", DocumentExtractor._extract_epub(filepath))]
-
-        return chapters
+        chapters = chapters_from_blocks(blocks, max_level)
+        return chapters or [("", "\n\n".join(text for _level, text in blocks))]
 
     @staticmethod
     def _extract_mobi_chapters(filepath: Path, min_level: str = "all") -> list[tuple[str, str]]:
@@ -1678,10 +1735,7 @@ class DocumentExtractor:
             raise RuntimeError(f"MOBI extraction failed: {exc}") from exc
         finally:
             if temp_dir is not None:
-                try:
-                    _shutil_mod.rmtree(str(temp_dir), ignore_errors=True)
-                except Exception:
-                    pass
+                _shutil_mod.rmtree(str(temp_dir), ignore_errors=True)
 
 
 @dataclass
@@ -1931,23 +1985,50 @@ DEFAULT_DOCUMENT_CONVERSION_SETTINGS: dict[str, object] = {
 # imported here so settings normalization and tests keep working.
 from dubbing.config import DEFAULT_DUBBING_SETTINGS  # noqa: E402
 
+# What load_app_settings() had to do about an unreadable file; empty when all is well.
+SETTINGS_NOTICE: str = ""
+
+
+def _read_settings_file(path: Path) -> dict:
+    """Parse a settings file; raises OSError or ValueError when it cannot be used."""
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(settings, dict):
+        raise ValueError("the file does not contain a settings object")
+    return settings
+
 
 def load_app_settings() -> dict:
+    """Read the saved settings, recovering from the last good backup if they are damaged."""
+    global SETTINGS_NOTICE
+    SETTINGS_NOTICE = ""
     if not APP_SETTINGS_PATH.exists():
         return _default_settings_dict()
     try:
-        settings = json.loads(APP_SETTINGS_PATH.read_text(encoding="utf-8"))
-    except Exception as exc:
-        import logging
-        logging.warning(f"Corrupted settings.json, using defaults: {exc}")
-        # Backup corrupted file
+        return normalize_app_settings(_read_settings_file(APP_SETTINGS_PATH))
+    except (OSError, ValueError) as exc:  # ValueError covers bad JSON and bad encoding
+        reason = exc
+
+    backup_path = APP_SETTINGS_PATH.with_suffix(".json.bak")
+    corrupt_path = APP_SETTINGS_PATH.with_suffix(".json.corrupt")
+    try:
+        APP_SETTINGS_PATH.replace(corrupt_path)
+        kept = f"The unreadable file is kept as {corrupt_path.name}."
+    except OSError:
+        kept = f"The unreadable file is still at {APP_SETTINGS_PATH}."
+    try:
+        settings = normalize_app_settings(_read_settings_file(backup_path))
+        outcome = "so your last saved backup was restored. Your most recent changes may need to be set again."
+    except (OSError, ValueError):
+        settings = _default_settings_dict()
+        outcome = "and no usable backup was found, so the app started with its default settings."
+    else:
         try:
-            backup_path = APP_SETTINGS_PATH.with_suffix(".json.bak")
-            APP_SETTINGS_PATH.rename(backup_path)
-        except Exception:
-            pass
-        settings = {}
-    return normalize_app_settings(settings)
+            shutil.copyfile(backup_path, APP_SETTINGS_PATH)
+        except OSError as exc:
+            logging.warning("Could not write the restored settings: %s", exc)
+    SETTINGS_NOTICE = f"Your settings file could not be read, {outcome} {kept}"
+    logging.warning("%s (%s)", SETTINGS_NOTICE, reason)
+    return settings
 
 
 def _default_settings_dict() -> dict:
@@ -2053,7 +2134,7 @@ def normalize_app_settings(raw_settings: object) -> dict:
     # Preserve deliberate light/dark/high-contrast choices, but make legacy
     # system settings deterministic and light.
     theme = settings["ui"].get("theme")
-    settings["ui"]["theme"] = theme if theme in THEMES and theme != "system" else "light"
+    settings["ui"]["theme"] = theme if isinstance(theme, str) and theme in THEMES else "light"
     settings["language_learning"]["language"] = normalize_learning_language(
         settings["language_learning"].get("language")
     )
@@ -2074,11 +2155,10 @@ def save_app_settings(settings: dict) -> None:
     """Persist settings atomically while retaining the previous valid file."""
     if APP_SETTINGS_PATH.exists():
         try:
-            APP_SETTINGS_PATH.with_suffix(".json.bak").write_text(
-                APP_SETTINGS_PATH.read_text(encoding="utf-8"), encoding="utf-8"
-            )
-        except OSError:
-            pass
+            _read_settings_file(APP_SETTINGS_PATH)  # never let damage replace the good backup
+            shutil.copyfile(APP_SETTINGS_PATH, APP_SETTINGS_PATH.with_suffix(".json.bak"))
+        except (OSError, ValueError) as exc:
+            logging.warning("The previous settings were not backed up: %s", exc)
     temp_path = APP_SETTINGS_PATH.with_suffix(".json.tmp")
     temp_path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
     temp_path.replace(APP_SETTINGS_PATH)
@@ -2100,7 +2180,12 @@ def add_context_menu(widget) -> None:
             menu.grab_release()
 
     widget.bind("<Button-3>", show_menu)
-    widget.bind("<Control-a>", lambda e: widget.event_generate("<<SelectAll>>"))
+
+    def select_all(_event):
+        widget.event_generate("<<SelectAll>>")
+        return "break"  # otherwise Tk's own Ctrl+A moves the cursor and clears the selection
+
+    widget.bind("<Control-a>", select_all)
 
 
 def make_validated_entry(parent, textvariable, validator="int", width=8, **kwargs):
@@ -2176,16 +2261,18 @@ PIPER_PREVIEW_TEXTS: dict[str, str] = {
 
 
 def piper_download_files(voice_info: dict, voice_dir: Path) -> list[PiperDownloadFile]:
-    """Resolve the .onnx/.onnx.json catalog files that are still missing on disk."""
+    """Resolve the .onnx/.onnx.json catalog files that are missing or incomplete on disk."""
     result: list[PiperDownloadFile] = []
     for rel_path in voice_info.get("files", {}):
         if not rel_path.endswith((".onnx", ".onnx.json")):
             continue
         local_path = voice_dir / Path(rel_path).name
-        if local_path.exists() and local_path.stat().st_size > 0:
-            continue
         entry = voice_info["files"][rel_path]
         size = int(entry.get("size_bytes", 0)) if isinstance(entry, dict) else 0
+        if local_path.exists():
+            local_size = local_path.stat().st_size
+            if local_size == size or (local_size > 0 and size <= 0):
+                continue
         result.append(PiperDownloadFile(rel_path, local_path, size))
     return result
 
@@ -2202,34 +2289,32 @@ def stream_download(
 ) -> None:
     """Stream `url` to `dest`, calling ``on_progress(done_bytes, total_bytes)`` per chunk.
 
-    A ``total_bytes`` of 0 signals that the total length is unknown. On failure the
-    partial destination file is removed so a later retry does not mistake it for a
-    complete download.
+    A ``total_bytes`` of 0 signals that the total length is unknown. ``dest`` appears
+    only once the download is complete; a dropped connection raises ``OSError`` and
+    leaves nothing behind, so a retry starts fresh.
     """
-    try:
-        with urlopen(url, timeout=60) as response:
-            total_bytes = 0
-            length_header = response.headers.get("Content-Length")
-            if length_header:
-                try:
-                    total_bytes = int(length_header)
-                except ValueError:
-                    total_bytes = 0
-            done_bytes = 0
-            with open(dest, "wb") as out_file:
-                while True:
-                    chunk = response.read(chunk_size)
-                    if not chunk:
-                        break
-                    out_file.write(chunk)
-                    done_bytes += len(chunk)
-                    on_progress(done_bytes, total_bytes)
-    except Exception:
-        try:
-            dest.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    with replacing_file(dest) as partial, urlopen(url, timeout=60) as response:
+        total_bytes = 0
+        length_header = response.headers.get("Content-Length")
+        if length_header:
+            try:
+                total_bytes = int(length_header)
+            except ValueError:
+                total_bytes = 0
+        done_bytes = 0
+        with open(partial, "wb") as out_file:
+            while True:
+                chunk = response.read(chunk_size)
+                if not chunk:
+                    break
+                out_file.write(chunk)
+                done_bytes += len(chunk)
+                on_progress(done_bytes, total_bytes)
+        if total_bytes and done_bytes != total_bytes:
+            raise OSError(
+                f"the connection ended early ({done_bytes} of {total_bytes} bytes arrived). "
+                "Please check your connection and try again"
+            )
 
 
 def piper_voice_files(voice_code: str, voice_dir: Path) -> list[Path]:
@@ -2292,12 +2377,16 @@ def piper_model_path(voice_code: str) -> Path:
 
 
 def piper_language_of_code(voice_code: str) -> str:
-    """Extract the ISO language ('hu', 'en', 'fr'...) from a Piper voice code.
+    """Extract the app language ('hu', 'en', 'zh-cn'...) from a Piper voice code.
 
     Piper codes look like 'hu_HU-anna-medium' or 'fr_FR-siwis-low'; the language
-    is the segment before the first underscore.
+    is the segment before the first underscore. Languages the app lists with their
+    region (Chinese is 'zh-cn') keep it.
     """
     prefix = voice_code.split("-", 1)[0]
+    regional = prefix.replace("_", "-").lower()
+    if regional in LANGUAGE_NAMES:
+        return regional
     return prefix.split("_", 1)[0].lower()
 
 
@@ -2317,6 +2406,16 @@ def piper_voices_for_language(
     ]
 
 
+def xtts_languages() -> list[str]:
+    """XTTS languages this installation can speak.
+
+    Japanese needs the optional ``cutlet`` package, so it is offered only with it.
+    """
+    return [
+        code for code in XTTS_LANGUAGES if code != "ja" or importlib.util.find_spec("cutlet") is not None
+    ]
+
+
 def engines_supporting_language(
     language: str, piper_options: dict[str, dict[str, str]]
 ) -> list[str]:
@@ -2324,7 +2423,7 @@ def engines_supporting_language(
     engines: list[str] = []
     if language in piper_languages(piper_options):
         engines.append(ENGINE_PIPER)
-    if language in XTTS_LANGUAGES:
+    if language in xtts_languages():
         engines.append(ENGINE_XTTS)
     if language in POCKET_LANGUAGES:
         engines.append(ENGINE_POCKET)
@@ -2333,7 +2432,7 @@ def engines_supporting_language(
 
 def available_languages(piper_options: dict[str, dict[str, str]]) -> list[str]:
     """Union of every language any engine can speak, in display order."""
-    langs = set(XTTS_LANGUAGES) | set(POCKET_LANGUAGES) | piper_languages(piper_options)
+    langs = set(xtts_languages()) | set(POCKET_LANGUAGES) | piper_languages(piper_options)
     ordered = [code for code in LANGUAGE_NAMES if code in langs]
     ordered += sorted(code for code in langs if code not in LANGUAGE_NAMES)
     return ordered
@@ -2385,15 +2484,82 @@ def select_engine(
     return ENGINE_XTTS if has_reference_wav else ENGINE_PIPER
 
 
+_CZECH_DATE = re.compile(r"\b\d{1,2}\.\d{1,2}\.(?:\d{2,4})?")
+_CZECH_PRICE = re.compile(r"([$€£])\s?(\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)?)")
+_CZECH_NUMBER = re.compile(r"\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?!\d)(?:,\d+)?|\d+(?:[.,]\d+)?")
+_CZECH_CURRENCIES = {"$": " dolarů", "€": " eur", "£": " liber"}
+
+
+def expand_czech_numbers(text: str) -> str:
+    """Write numbers out as Czech words; the XTTS tokenizer cannot read Czech digits."""
+    if not re.search(r"\d", text):
+        return text
+    try:
+        from num2words import CONVERTER_CLASSES
+        from num2words import num2words
+    except ImportError as exc:
+        raise RuntimeError(
+            "XTTS v2 needs the num2words package to read numbers in Czech. Please write the "
+            "numbers as words, choose a Piper voice, or install it with: pip install num2words"
+        ) from exc
+    code = "cs" if "cs" in CONVERTER_CLASSES else "cz"  # renamed between num2words releases
+
+    def spoken(match: re.Match[str]) -> str:
+        number = re.sub(r"\s", "", match.group()).replace(",", ".")
+        if len(number) > 15 or re.match(r"0\d", number):  # serial numbers: one digit at a time
+            return " ".join(num2words(int(digit), lang=code) for digit in number if digit.isdigit())
+        return num2words(float(number) if "." in number else int(number), lang=code)
+
+    text = _CZECH_DATE.sub(lambda match: match.group().replace(".", ". ").strip(), text)
+    text = _CZECH_PRICE.sub(r"\2\1", text)
+    text = _CZECH_NUMBER.sub(spoken, text)
+    for symbol, word in _CZECH_CURRENCIES.items():
+        text = text.replace(symbol, word)
+    return text
+
+
+def change_tempo(segment: AudioSegment, speed: float) -> AudioSegment:
+    """Speak ``segment`` faster or slower without changing its pitch (ffmpeg ``atempo``)."""
+    if speed == 1.0 or not segment.raw_data:
+        return segment
+    pcm = ["-f", f"s{segment.sample_width * 8}le", "-ar", str(segment.frame_rate), "-ac", str(segment.channels)]
+    command = [
+        imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", *pcm, "-i", "pipe:0",
+        "-filter:a", f"atempo={speed}", *pcm, "pipe:1",
+    ]
+    result = subprocess.run(command, input=segment.raw_data, capture_output=True, check=False)
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(
+            f"The speech speed could not be changed to {speed:g}x. Please try again at 1.0x. (Details: {detail})"
+        )
+    return AudioSegment(
+        data=result.stdout,
+        sample_width=segment.sample_width,
+        frame_rate=segment.frame_rate,
+        channels=segment.channels,
+    )
+
+
+# XTTS accepts about 400 tokens at a time; a dense script reaches that well before
+# MAX_CHARS_PER_CHUNK, so its chunks are spoken in smaller parts.
+XTTS_PART_CHARS = {"zh-cn": 80, "ja": 70}
+
+
 class XTTSService:
     def __init__(self, log: Callable[[str], None]) -> None:
         self._log = log
+        # Read aloud and file generation can overlap; the model serves one at a time.
+        self._lock = threading.RLock()
         self._tts = None
         self._sample_rate = 24000
 
     def ensure_loaded(self) -> None:
-        if self._tts is not None:
-            return
+        with self._lock:
+            if self._tts is None:
+                self._load()
+
+    def _load(self) -> None:
         self._log("Loading XTTS v2 model. First load can take a while.")
         try:
             import torch
@@ -2427,29 +2593,64 @@ class XTTSService:
         patched_load._coqui_xtts_patched = True
         torch_module.load = patched_load
 
+    def _check_request(self, request: SynthesisRequest) -> None:
+        if request.language in XTTS_LANGUAGES and request.language not in xtts_languages():
+            raise RuntimeError(
+                "XTTS v2 needs an extra package to read Japanese. You can install it with: "
+                "pip install cutlet unidic-lite — then restart the app."
+            )
+        speakers = getattr(self._tts, "speakers", None)
+        speaker = request.speaker_name or DEFAULT_SPEAKER
+        if not request.speaker_wav and isinstance(speakers, list) and speaker not in speakers:
+            raise RuntimeError(
+                f"XTTS v2 has no built-in speaker called '{speaker}'. Please choose a name from the "
+                f"speaker list, such as {DEFAULT_SPEAKER}, or pick a reference clip to clone a voice."
+            )
+
+    def _speak(self, text: str, request: SynthesisRequest) -> np.ndarray:
+        """Synthesize one piece of text; the caller holds the lock."""
+        if request.speed == 1.0:
+            voice = (
+                {"speaker_wav": request.speaker_wav}
+                if request.speaker_wav
+                else {"speaker": request.speaker_name or DEFAULT_SPEAKER}
+            )
+            wav = self._tts.tts(text=text, language=request.language, split_sentences=True, **voice)
+        else:
+            # TTS.api accepts `speed` but never passes it on; the synthesizer does.
+            wav = self._tts.synthesizer.tts(
+                text=text,
+                speaker_name=None if request.speaker_wav else request.speaker_name or DEFAULT_SPEAKER,
+                language_name=request.language,
+                speaker_wav=request.speaker_wav or None,
+                split_sentences=True,
+                speed=request.speed,
+            )
+        return np.asarray(wav, dtype=np.float32)
+
     def iter_segments(self, request: SynthesisRequest, start_offset: int = 0):
-        self.ensure_loaded()
-        AudioSegment.converter = imageio_ffmpeg.get_ffmpeg_exe()
         chunks = chunk_text_with_offsets(request.text, start_offset=start_offset)
         if not chunks:
             raise ValueError("Text is empty after cleanup.")
+        with self._lock:
+            self.ensure_loaded()
+            self._check_request(request)
+        AudioSegment.converter = imageio_ffmpeg.get_ffmpeg_exe()
 
         self._log(f"Prepared {len(chunks)} chunk(s) for synthesis.")
-
-        kwargs = {"language": request.language}
-        if request.speed != 1.0:
-            kwargs["speed"] = request.speed
         if request.speaker_wav:
-            kwargs["speaker_wav"] = request.speaker_wav
             self._log("Voice source: reference WAV")
         else:
-            kwargs["speaker"] = request.speaker_name or DEFAULT_SPEAKER
-            self._log(f"Voice source: built-in speaker '{kwargs['speaker']}'")
+            self._log(f"Voice source: built-in speaker '{request.speaker_name or DEFAULT_SPEAKER}'")
 
+        part_chars = XTTS_PART_CHARS.get(request.language, MAX_CHARS_PER_CHUNK)
         for index, chunk in enumerate(chunks, start=1):
             self._log(f"Synthesizing chunk {index}/{len(chunks)}")
-            wav = self._tts.tts(text=chunk.text, split_sentences=True, **kwargs)
-            array = np.asarray(wav, dtype=np.float32)
+            text = expand_czech_numbers(chunk.text) if request.language == "cs" else chunk.text
+            with self._lock:
+                array = np.concatenate(
+                    [self._speak(part.text, request) for part in chunk_text_with_offsets(text, part_chars)]
+                )
             pcm = np.int16(np.clip(array, -1.0, 1.0) * 32767).tobytes()
             segment = AudioSegment(
                 data=pcm,
@@ -2477,8 +2678,13 @@ class PiperService:
     def __init__(self, log: Callable[[str], None]) -> None:
         self._log = log
         self._voices: dict[str, object] = {}
+        self._lock = threading.RLock()
 
     def ensure_loaded(self, voice_code: str):
+        with self._lock:
+            return self._load(voice_code)
+
+    def _load(self, voice_code: str):
         voice = self._voices.get(voice_code)
         if voice is not None:
             return voice
@@ -2504,11 +2710,11 @@ class PiperService:
 
     def iter_segments(self, request: SynthesisRequest, start_offset: int = 0):
         voice_code = request.piper_voice_code
-        voice = self.ensure_loaded(voice_code)
-        AudioSegment.converter = imageio_ffmpeg.get_ffmpeg_exe()
         chunks = chunk_text_with_offsets(request.text, start_offset=start_offset)
         if not chunks:
             raise ValueError("Text is empty after cleanup.")
+        voice = self.ensure_loaded(voice_code)
+        AudioSegment.converter = imageio_ffmpeg.get_ffmpeg_exe()
 
         self._log(f"Prepared {len(chunks)} chunk(s) for synthesis.")
         self._log(f"Voice source: Piper '{voice_code}'")
@@ -2521,7 +2727,9 @@ class PiperService:
             syn_config = None
             if request.speed != 1.0:
                 syn_config = SynthesisConfig(length_scale=1.0 / request.speed)
-            for audio_chunk in voice.synthesize(chunk.text, syn_config=syn_config):
+            with self._lock:
+                audio_chunks = list(voice.synthesize(chunk.text, syn_config=syn_config))
+            for audio_chunk in audio_chunks:
                 segment += AudioSegment(
                     data=audio_chunk.audio_int16_bytes,
                     sample_width=audio_chunk.sample_width,
@@ -2551,6 +2759,8 @@ class PocketTTSService:
         self._loaded_language = None
         self._voice_states: dict = {}
         self._sample_rate = 24000
+        # One model holds one language, so a second job may only switch it between chunks.
+        self._lock = threading.RLock()
 
     def _resolve_language(self, lang_code: str) -> str:
         resolved = POCKET_LANG_MAP.get(lang_code)
@@ -2591,7 +2801,10 @@ class PocketTTSService:
         return POCKET_VOICE_DIR / f"{safe}.safetensors"
 
     def ensure_loaded(self, lang_code: str = "en") -> None:
-        lang = self._resolve_language(lang_code)
+        with self._lock:
+            self._load(self._resolve_language(lang_code))
+
+    def _load(self, lang: str) -> None:
         if self._model is not None and self._loaded_language == lang:
             return
         if self._model is not None:
@@ -2646,31 +2859,38 @@ class PocketTTSService:
         return state
 
     def iter_segments(self, request: SynthesisRequest, start_offset: int = 0):
-        self.ensure_loaded(request.language)
-        AudioSegment.converter = imageio_ffmpeg.get_ffmpeg_exe()
         chunks = chunk_text_with_offsets(request.text, start_offset=start_offset)
         if not chunks:
             raise ValueError("Text is empty after cleanup.")
+        AudioSegment.converter = imageio_ffmpeg.get_ffmpeg_exe()
         if request.speaker_wav:
             voice_source = request.speaker_wav
         else:
             voice_source = request.speaker_name or POCKET_DEFAULT_VOICE
-        voice_state = self._get_voice_state(voice_source)
+        with self._lock:
+            self.ensure_loaded(request.language)
+            language = self._loaded_language
+            voice_state = self._get_voice_state(voice_source)
         self._log(f"Prepared {len(chunks)} chunk(s) for synthesis.")
         for index, chunk in enumerate(chunks, start=1):
             self._log(f"Synthesizing chunk {index}/{len(chunks)}")
-            audio_tensor = self._model.generate_audio(
-                voice_state, chunk.text, copy_state=True
-            )
+            with self._lock:
+                if self._loaded_language != language:  # another job switched the model
+                    self._load(language)
+                    voice_state = self._get_voice_state(voice_source)
+                audio_tensor = self._model.generate_audio(
+                    voice_state, chunk.text, copy_state=True
+                )
+                sample_rate = self._sample_rate
             array = audio_tensor.cpu().numpy()
             pcm = np.int16(np.clip(array, -1.0, 1.0) * 32767).tobytes()
             segment = AudioSegment(
                 data=pcm,
                 sample_width=2,
-                frame_rate=self._sample_rate,
+                frame_rate=sample_rate,
                 channels=1,
             )
-            yield chunk, segment
+            yield chunk, change_tempo(segment, request.speed)
 
     def synthesize(self, request: SynthesisRequest) -> Path:
         chunks = list(self.iter_segments(request))
@@ -2720,11 +2940,32 @@ class SynthesisCoordinator:
 
 
 class AudioPlayer:
+    """Plays audio files, one at a time.
+
+    A read-aloud *session* spans many short files, including the quiet moments
+    while the next one is prepared, so pausing holds until the person resumes.
+    """
+
     def __init__(self, log: Callable[[str], None]) -> None:
         self._log = log
         self._ready = False
         self._paused = False
         self._active = False
+        self._session: object | None = None
+        self._playback = 0
+        self._lock = threading.RLock()
+
+    def begin_session(self, session: object) -> None:
+        with self._lock:
+            self._session = session
+            self._paused = False
+
+    def end_session(self, session: object) -> None:
+        """End ``session`` unless a newer one has already taken over."""
+        with self._lock:
+            if self._session is session:
+                self._session = None
+                self._paused = False
 
     def ensure_ready(self) -> None:
         if self._ready:
@@ -2743,68 +2984,90 @@ class AudioPlayer:
         self._ready = True
 
     def play(self, path: Path) -> None:
+        with self._lock:
+            self._paused = False
+            self._start(path)
+
+    def _start(self, path: Path) -> int:
+        """Begin playing ``path``; returns a number identifying this playback."""
         self.ensure_ready()
         import pygame
 
-        self._paused = False
-        self._active = True
         pygame.mixer.music.load(str(path))
         pygame.mixer.music.play()
+        self._active = True
+        self._playback += 1
         self._log(f"Playing audio: {path.name}")
+        return self._playback
 
     def play_blocking(self, path: Path, stop_event: threading.Event) -> None:
-        self.play(path)
-        import pygame
-
-        try:
-            while True:
-                if stop_event.is_set():
-                    pygame.mixer.music.stop()
-                    return
-                if self._paused:
-                    time.sleep(0.05)
-                    continue
-                if not pygame.mixer.music.get_busy():
-                    return
-                time.sleep(0.05)
-        finally:
-            self._paused = False
-            self._active = False
-
-    def pause(self) -> None:
-        if not self._active:
-            return
         self.ensure_ready()
         import pygame
 
-        pygame.mixer.music.pause()
-        self._paused = True
+        while True:
+            with self._lock:
+                if stop_event.is_set():
+                    return
+                if not self._paused:
+                    playback = self._start(path)
+                    break
+            time.sleep(0.05)
+        try:
+            while True:
+                with self._lock:
+                    if self._playback != playback:  # something newer is playing; leave it alone
+                        return
+                    if stop_event.is_set():
+                        pygame.mixer.music.stop()
+                        return
+                    if not self._paused and not pygame.mixer.music.get_busy():
+                        return
+                time.sleep(0.05)
+        finally:
+            with self._lock:
+                if self._playback == playback:
+                    self._active = False
+                    if self._session is None:
+                        self._paused = False
+
+    def pause(self) -> None:
+        with self._lock:
+            if not self.is_active():
+                return
+            if self._active:
+                import pygame
+
+                pygame.mixer.music.pause()
+            self._paused = True
         self._log("Playback paused.")
 
     def resume(self) -> None:
-        if not self._active:
-            return
-        self.ensure_ready()
-        import pygame
+        with self._lock:
+            if not self.is_active():
+                return
+            if self._active:
+                import pygame
 
-        pygame.mixer.music.unpause()
-        self._paused = False
+                pygame.mixer.music.unpause()
+            self._paused = False
         self._log("Playback resumed.")
 
     def stop(self, quiet: bool = False) -> None:
-        if not self._ready:
-            return
-        import pygame
+        with self._lock:
+            was_active = self.is_active()
+            if self._ready:
+                import pygame
 
-        was_active = self._active
-        pygame.mixer.music.stop()
-        self._paused = False
-        self._active = False
+                pygame.mixer.music.stop()
+            self._session = None
+            self._paused = False
+            self._active = False
         if was_active and not quiet:
             self._log("Playback stopped.")
 
     def is_active(self) -> bool:
-        return self._active
+        """True while a file plays or a read-aloud session is under way."""
+        return self._active or self._session is not None
 
     def is_paused(self) -> bool:
         return self._paused
@@ -5114,6 +5377,11 @@ class App:
         self._bind_shortcuts()
         self.root.protocol("WM_DELETE_WINDOW", self._confirm_exit)
         self.root.after(150, self.flush_logs)
+        self.root.after_idle(self._show_settings_notice)
+
+    def _show_settings_notice(self) -> None:
+        if SETTINGS_NOTICE:
+            show_info(self.root, "Your settings", SETTINGS_NOTICE)
 
     def _on_language_display_changed(self, *_args) -> None:
         self.language.set(language_code_from_display(self.language_display.get()))
@@ -5817,10 +6085,8 @@ class App:
 
     def save_audio_as(self) -> None:
         """Pick output file and generate audio."""
-        self.pick_output_file()
-        if self.output_file.get().strip():
-            self._mark_text_clean()
-        self.start_generation()
+        if self.pick_output_file():
+            self.start_generation()
 
     def export_log(self) -> None:
         """Export the status log to a file."""
@@ -6195,7 +6461,11 @@ class App:
         if path:
             self.speaker_wav.set(path)
 
-    def pick_output_file(self) -> None:
+    # The exact path the person agreed to in the save dialog, good for one run.
+    _replaceable_output: Path | None = None
+
+    def pick_output_file(self) -> bool:
+        """Ask where to save the audio; returns False when the dialog is cancelled."""
         # Use saved default format to determine initial extension
         default_format = self.settings.get("audio", {}).get("default_format", "MP3")
         ext_map = {"MP3": ".mp3", "OGG": ".ogg", "WAV": ".wav"}
@@ -6215,9 +6485,36 @@ class App:
             ],
             initialfile=initial_file,
         )
-        if path:
-            self.output_file.set(path)
-            self._mark_text_clean()
+        if not path:
+            return False
+        self.output_file.set(path)
+        self._replaceable_output = Path(path)
+        self._remember_output_folder(Path(path).parent)
+        return True
+
+    def _remember_output_folder(self, folder: Path) -> None:
+        if not self.settings.get("general", {}).get("auto_save_output_folder", True):
+            return
+        paths = self.settings.setdefault("paths", {})
+        if paths.get("output_folder") == str(folder):
+            return
+        paths["output_folder"] = str(folder)
+        try:
+            save_app_settings(self.settings)
+        except OSError as exc:
+            self.enqueue_log(f"The output folder could not be remembered for next time: {exc}")
+
+    def _claim_output_path(self, requested: Path) -> Path:
+        """Replace a file only if it was just chosen in the save dialog; otherwise pick a free name."""
+        replaceable, self._replaceable_output = self._replaceable_output, None
+        if requested == replaceable:
+            return requested
+        output = unique_output_path(requested)
+        if output != requested:
+            self.enqueue_log(
+                f"{requested.name} already exists and stays as it is. This audio will be saved as {output.name}."
+            )
+        return output
 
     def open_voice_wizard(self) -> None:
         if self.voice_wizard is not None and self.voice_wizard.window.winfo_exists():
@@ -6237,15 +6534,12 @@ class App:
         if self.dub_wizard is not None:
             try:
                 if self.dub_wizard.window.winfo_exists():
-                    try:
-                        self.dub_wizard.window.deiconify()
-                    except Exception:
-                        pass
+                    self.dub_wizard.window.deiconify()
                     self.dub_wizard.window.lift()
                     self.dub_wizard.window.focus_force()
                     return
-            except Exception:
-                pass
+            except TclError:
+                self.dub_wizard = None  # the earlier window is gone; open a new one
         try:
             from dubbing.ui_wizard import DubbingWizard
         except Exception as exc:
@@ -6255,15 +6549,13 @@ class App:
                 "For full dubbing install: ./setup.sh --with-dubbing",
             )
             return
+        from dubbing import dub_language_code
+
         self.dub_wizard = DubbingWizard(self)
-        try:
-            from dubbing import dub_language_code as _dub_code
-            self.settings.setdefault("dubbing", {}).update({
-                "source_lang": _dub_code(self.dub_wizard.source_lang.get()),
-                "target_lang": _dub_code(self.dub_wizard.target_lang.get()),
-            })
-        except Exception:
-            pass
+        self.settings.setdefault("dubbing", {}).update({
+            "source_lang": dub_language_code(self.dub_wizard.source_lang.get()),
+            "target_lang": dub_language_code(self.dub_wizard.target_lang.get()),
+        })
 
     def show_dubbing_guide(self) -> None:
         show_info(
@@ -6291,7 +6583,7 @@ class App:
             return
         self.lang_learning_wizard = LanguageLearningWizard(self)
 
-    def open_path_in_system(self, path: Path) -> None:  # pragma: no cover
+    def open_path_in_system(self, path: Path) -> None:
         if sys.platform.startswith("win"):
             os.startfile(str(path))
             return
@@ -6347,12 +6639,9 @@ class App:
         buttons.pack(fill="x", side="bottom", pady=(8, 0))
         self.generation_close_button = ttk.Button(buttons, text="Close", command=self.close_generation_modal, state="disabled")
         self.generation_close_button.pack(side="right")
-        self.generation_cancel_icon = make_playback_icon(self.root, "cancel")
         self.generation_cancel_button = ttk.Button(
             buttons,
             text="Cancel",
-            image=self.generation_cancel_icon,
-            compound="left",
             command=self.cancel_generation,
         )
         self.generation_cancel_button.pack(side="right", padx=(0, 8))
@@ -6394,10 +6683,10 @@ class App:
         self, result: Path | None, error: str | None = None, *, cancelled: bool = False
     ) -> None:
         self._set_generation_active(False)
-        if hasattr(self, "generation_cancel_button"):
-            self.generation_cancel_button.configure(state="disabled")
         if self.generation_modal is None or not self.generation_modal.winfo_exists() or self.generation_progress is None:
             return
+        if hasattr(self, "generation_cancel_button"):
+            self.generation_cancel_button.configure(state="disabled")
 
         if cancelled:
             self.generation_progress["value"] = 0
@@ -6452,6 +6741,9 @@ class App:
                 break
             except UnicodeDecodeError:
                 continue
+            except OSError as exc:
+                show_error(self.root, "File not opened", f"This file could not be read: {exc}")
+                return
         if content is None:
             show_error(self.root, "Decode failed", f"Could not decode {path}. Tried: UTF-8, CP1252, Latin-1")
             return
@@ -6620,6 +6912,7 @@ class App:
             if any(self.service.resolve_engine(item_request) == ENGINE_XTTS for _item, item_request in requests):
                 if not self.ensure_xtts_license_acceptance():
                     return
+            request = replace(request, output_file=self._claim_output_path(request.output_file))
             self.enqueue_log("Starting bilingual synthesis job.")
             self.generation_cancel_event = threading.Event()
             self.show_generation_modal(request.output_file)
@@ -6635,6 +6928,7 @@ class App:
         if self.service.resolve_engine(request) == ENGINE_XTTS and not self.ensure_xtts_license_acceptance():
             return
 
+        request = replace(request, output_file=self._claim_output_path(request.output_file))
         self.enqueue_log("Starting synthesis job.")
         self.generation_cancel_event = threading.Event()
         self.show_generation_modal(request.output_file)
@@ -6674,6 +6968,7 @@ class App:
             self.player.stop(quiet=True)
             self.cleanup_preview_files()
             self.preview_stop_event = threading.Event()
+            self.player.begin_session(self.preview_stop_event)
             job_id = self.preview_job_id
             self.enqueue_log("Preparing bilingual read-aloud preview.")
             self.preview_worker = threading.Thread(
@@ -6693,6 +6988,7 @@ class App:
         self.player.stop(quiet=True)
         self.cleanup_preview_files()
         self.preview_stop_event = threading.Event()
+        self.player.begin_session(self.preview_stop_event)
         job_id = self.preview_job_id
         if reason == "click_jump":
             self.enqueue_log("Jumping read aloud to clicked word.")
@@ -6707,6 +7003,20 @@ class App:
         )
         self.preview_worker.start()
         self.update_playback_toggle_label()
+
+    def _play_preview(
+        self,
+        segment: AudioSegment,
+        preview_path: Path,
+        preview_paths: list[Path],
+        stop_event: threading.Event,
+    ) -> None:
+        if segment.duration_seconds == 0:
+            return  # text such as "..." has nothing to say
+        preview_paths.append(preview_path)
+        export_audio_segment(segment, preview_path)
+        self.root.after(0, self.update_playback_toggle_label)
+        self.player.play_blocking(preview_path, stop_event)
 
     def run_read_aloud(
         self,
@@ -6724,10 +7034,9 @@ class App:
 
                 self.root.after(0, lambda offset=chunk.start: self.highlight_read_aloud_line(offset))
                 preview_path = preview_dir / f"read-aloud-preview-{job_id}-{index}.wav"
-                preview_paths.append(preview_path)
-                export_audio_segment(segment, preview_path)
-                self.root.after(0, lambda: self.set_playback_controls_active(True))
-                self.player.play_blocking(preview_path, stop_event)
+                self._play_preview(segment, preview_path, preview_paths, stop_event)
+            if not preview_paths and not stop_event.is_set():
+                self.enqueue_log("There was nothing to read aloud here. Words or numbers can be spoken.")
         except MissingDependencyError as exc:
             self.enqueue_log(f"Error: {exc}")
             self.root.after(0, lambda e=exc: self._show_missing_dependency(e.package, e.install_cmd, e.extra))
@@ -6739,6 +7048,7 @@ class App:
             error_message = str(exc)
             self.root.after(0, lambda message=error_message: show_error(self.root, "Read aloud failed", message))
         finally:
+            self.player.end_session(stop_event)
             if preview_paths:
                 self.root.after(750, lambda paths=tuple(preview_paths): self.cleanup_preview_files(paths))
             if job_id == self.preview_job_id:
@@ -6764,10 +7074,7 @@ class App:
                         break
                     preview_index += 1
                     preview_path = preview_dir / f"read-aloud-preview-{job_id}-{preview_index}.wav"
-                    preview_paths.append(preview_path)
-                    export_audio_segment(segment, preview_path)
-                    self.root.after(0, lambda: self.set_playback_controls_active(True))
-                    self.player.play_blocking(preview_path, stop_event)
+                    self._play_preview(segment, preview_path, preview_paths, stop_event)
                 if stop_event.is_set() or job_id != self.preview_job_id:
                     break
                 if item.pause_after_ms:
@@ -6784,6 +7091,7 @@ class App:
             self.enqueue_log(f"Error: {exc}")
             self.root.after(0, lambda message=str(exc): show_error(self.root, "Read aloud failed", message))
         finally:
+            self.player.end_session(stop_event)
             if preview_paths:
                 self.root.after(750, lambda paths=tuple(preview_paths): self.cleanup_preview_files(paths))
             if job_id == self.preview_job_id:
@@ -6831,8 +7139,7 @@ class App:
         paused = bool(self.player.is_paused())
         self.pause_playback_button.configure(state="normal" if active and not paused else "disabled")
         self.resume_playback_button.configure(state="normal" if active and paused else "disabled")
-        worker_running = self.preview_worker and self.preview_worker.is_alive() and not self.preview_stop_event.is_set()
-        self.stop_playback_button.configure(state="normal" if active or worker_running else "disabled")
+        self.stop_playback_button.configure(state="normal" if active else "disabled")
 
     def set_playback_controls_active(self, active: bool) -> None:
         if not hasattr(self, "pause_playback_button"):
@@ -6842,12 +7149,11 @@ class App:
         self.stop_playback_button.configure(state="normal" if active else "disabled")
 
     def get_text_content(self) -> str:
-        if getattr(self, "_text_placeholder_visible", False):
-            return ""
         return self.text.get("1.0", "end-1c")
 
     def text_index_to_offset(self, index: str) -> int:
-        return int(self.text.count("1.0", index, "chars")[0])
+        # Text.count() returns None for an empty range and counts an emoji as two.
+        return len(self.text.get("1.0", index))
 
     def offset_to_text_index(self, offset: int) -> str:
         return f"1.0 + {offset} chars"
@@ -6993,9 +7299,7 @@ class App:
             self.root.after(0, lambda message=error_message: self.finish_generation_modal(None, error=message))
             return
 
-        if self.generation_cancel_event.is_set():
-            self.root.after(0, lambda: self.finish_generation_modal(None, cancelled=True))
-            return
+        # A cancel that arrives while saving comes too late: the file is complete, so say so.
         self.enqueue_log(f"Saved audio: {result}")
         self.root.after(0, lambda path=result: self.finish_generation_modal(path))
 
@@ -7051,9 +7355,7 @@ class App:
             self.enqueue_log(f"Error: {exc}")
             self.root.after(0, lambda message=str(exc): self.finish_generation_modal(None, error=message))
             return
-        if self.generation_cancel_event.is_set():
-            self.root.after(0, lambda: self.finish_generation_modal(None, cancelled=True))
-            return
+        # A cancel that arrives while saving comes too late: the file is complete, so say so.
         self.enqueue_log(f"Saved audio: {output_file}")
         self.root.after(0, lambda: self.finish_generation_modal(output_file))
 

@@ -11,6 +11,12 @@ from app import App
 from app import SettingsDialog
 
 
+@pytest.fixture(autouse=True)
+def private_settings_file(tmp_path, monkeypatch):
+    """Saving settings in a test must never touch the project's own settings.json."""
+    monkeypatch.setattr("app.APP_SETTINGS_PATH", tmp_path / "settings.json")
+
+
 class Var:
     def __init__(self, value=None):
         self.value = value

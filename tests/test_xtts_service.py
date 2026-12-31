@@ -196,20 +196,20 @@ class TestXTTSServiceSpeed:
         svc = XTTSService(log=MagicMock())
         mock_tts = MagicMock()
         svc._tts = mock_tts
-        mock_tts.tts.return_value = [0.0, 1.0, -1.0]
+        mock_tts.synthesizer.tts.return_value = [0.0, 1.0, -1.0]
 
         with patch("app.AudioSegment.converter", "/fake/ffmpeg"):
             list(svc.iter_segments(_make_request(text="Hello.", speed=1.5)))
-        call_kwargs = mock_tts.tts.call_args[1]
+        call_kwargs = mock_tts.synthesizer.tts.call_args[1]
         assert call_kwargs["speed"] == 1.5
 
     def test_speed_2_passed_to_tts(self):
         svc = XTTSService(log=MagicMock())
         mock_tts = MagicMock()
         svc._tts = mock_tts
-        mock_tts.tts.return_value = [0.0, 1.0, -1.0]
+        mock_tts.synthesizer.tts.return_value = [0.0, 1.0, -1.0]
 
         with patch("app.AudioSegment.converter", "/fake/ffmpeg"):
             list(svc.iter_segments(_make_request(text="Hello.", speed=2.0)))
-        call_kwargs = mock_tts.tts.call_args[1]
+        call_kwargs = mock_tts.synthesizer.tts.call_args[1]
         assert call_kwargs["speed"] == 2.0
