@@ -25,11 +25,12 @@ def test_extract_success_mocked(tmp_path, monkeypatch):
     assert out == tmp_path / "out.wav"
 
 
-def test_export_all_formats_mocked(tmp_path, monkeypatch):
+def test_export_all_formats(tmp_path):
     from dubbing import stages as stages_mod
-    monkeypatch.setattr(stages_mod, "_ffmpeg", lambda *a, **k: None)
-    for ext in (".wav", ".mp3", ".ogg"):
-        assert stages_mod.export_audio(tmp_path / "a.wav", tmp_path / f"out{ext}") == tmp_path / f"out{ext}"
+    wav = _tiny_wav(tmp_path / "a.wav", 0.2)
+    for ext, magic in ((".wav", b"RIFF"), (".mp3", b"ID3"), (".ogg", b"OggS")):
+        out = stages_mod.export_audio(wav, tmp_path / f"out{ext}")
+        assert out == tmp_path / f"out{ext}" and out.read_bytes().startswith(magic)
 
 
 def test_fit_squeeze_mocked(tmp_path, monkeypatch):

@@ -1,10 +1,14 @@
 """DubPipeline orchestration with injectable stages (testable without models)."""
 from __future__ import annotations
 
+import inspect
+import shutil
 import threading
+import wave
 from pathlib import Path
 from typing import Callable
 
+from . import proc
 from .config import DubJob
 from .config import Segment
 
@@ -16,6 +20,11 @@ def unique_output(base: Path) -> Path:
         return base
     import time
     return base.with_name(f"{base.stem}_{time.strftime('%Y%m%d-%H%M%S')}{base.suffix}")
+
+
+def _accepts(stage: Callable, *names: str) -> bool:
+    """True when an injectable stage takes these optional arguments."""
+    return set(names) <= set(inspect.signature(stage).parameters)
 
 
 class DubPipeline:
@@ -42,17 +51,20 @@ class DubPipeline:
         """Run transcription + translation; with full=True also synthesize the dub.
 
         Without ``full`` only the translated SRT (+ transcript JSON) is written
-        and returned. A full run returns the final dubbed media file."""
+        and returned. A full run returns the final dubbed media file, with the
+        translated subtitles saved beside it."""
+        with proc.stoppable(self.stop_event):
+            return self._run(work_dir, extract, transcribe, translate, synthesize, full, progress)
+
+    def _run(self, work_dir: Path, extract, transcribe, translate, synthesize, full: bool,
+             progress: ProgressFn | None) -> Path:
         from . import is_video_input
         from . import stages
         from . import subtitles
 
         def prog(pct: int, label: str) -> None:
-            try:
-                if progress is not None:
-                    progress(max(0, min(100, int(pct))), label)
-            except Exception:
-                pass
+            if progress is not None:
+                progress(max(0, min(100, int(pct))), label)
 
         self.job.validate()
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -60,25 +72,13 @@ class DubPipeline:
         prog(2, "starting")
         extract = extract or stages.extract_audio
         sep_enabled = bool(getattr(self.job, "separation_enabled", False))
-        try:
-            import inspect as _inspect2
-            _params = set(_inspect2.signature(extract).parameters)
-            if "channels" in _params or extract is stages.extract_audio:
-                wav = extract(self.job.input, work_dir / "extracted.wav",
-                              channels=2 if sep_enabled else 1)
-            else:
-                wav = extract(self.job.input, work_dir / "extracted.wav")
-        except (TypeError, ValueError):
-            wav = extract(self.job.input, work_dir / "extracted.wav")
+        options = {"channels": 2 if sep_enabled else 1} if _accepts(extract, "channels") else {}
+        wav = extract(self.job.input, work_dir / "extracted.wav", **options)
         self.log(f"Extracted: {wav.name}")
         self._check("extract")
         prog(8, "extracted audio")
 
-        separate = getattr(stages, "separate_background", None)
-        if separate is not None:
-            _vocal, bg = separate(wav, work_dir, bool(getattr(self.job, "separation_enabled", False)))
-        else:  # pragma: no cover - very old stages module
-            _vocal, bg = wav, None
+        _vocal, bg = stages.separate_background(wav, work_dir, sep_enabled)
         self.log(f"Vocal: {Path(_vocal).name}" + (f" + bg {bg.name}" if bg is not None else " (no separation)"))
         self._check("separate")
         prog(15, "separated vocals" if bg is not None else "separation skipped")
@@ -88,22 +88,15 @@ class DubPipeline:
         # while VAD-on-stem drops quiet real verses; the mix is complete
         # with clean gaps. The stem feeds only the bg mix + clone reference.
         transcribe = transcribe or stages.transcribe
-        try:
-            import inspect as _inspect
-            params = set(_inspect.signature(transcribe).parameters)
-            if params >= {"model_size", "language", "vad_filter"} or transcribe is stages.transcribe:
-                segments: list[Segment] = transcribe(
-                    wav,
-                    model_size=getattr(self.job, "whisper_model", "small"),
-                    language=getattr(self.job, "source_lang", "en"),
-                    vad_filter=False,
-                )
-            elif "model_size" in params:
-                segments = transcribe(wav, getattr(self.job, "whisper_model", "small"))
-            else:
-                segments = transcribe(wav)
-        except RuntimeError as exc:
-            raise RuntimeError(str(exc)) from exc
+        options = {}
+        if _accepts(transcribe, "model_size", "language", "vad_filter"):
+            options = {"model_size": self.job.whisper_model, "language": self.job.source_lang, "vad_filter": False}
+        segments: list[Segment] = transcribe(wav, **options)
+        if not segments:
+            raise ValueError(
+                f"No speech was found in {self.job.input.name}, so there is nothing to dub yet. "
+                "Another file, the right source language or a larger transcription model may help."
+            )
         self.log(f"Transcribed {len(segments)} segments")
         self._check("transcribe")
         prog(35, f"transcribed {len(segments)} segments")
@@ -120,11 +113,18 @@ class DubPipeline:
         prog(55, f"translated {len(segments)} segments")
 
         srt = subtitles.write_srt(segments, work_dir / "dub.srt", translated=True)
-        burn_srt = srt
-        if getattr(self.job, "subtitle_track", "translated") == "source":
+        shown_srt = srt
+        burn_in = self.job.burn_in
+        if burn_in:
+            from . import has_libass
+            if not has_libass():
+                burn_in = False
+                self.log("NOTE: this ffmpeg cannot burn in subtitles (libass is missing). "
+                         "They will be added as a track you can switch on in your player instead.")
+        if burn_in and self.job.subtitle_track == "source":
             # Burn path only: show the original lines instead of the dub.
             # The soft-sub path always muxes the translated track + sidecar.
-            burn_srt = subtitles.write_srt(segments, work_dir / "dub_source.srt", translated=False)
+            shown_srt = subtitles.write_srt(segments, work_dir / "dub_source.srt", translated=False)
             self.log("Subtitle track: source (burn-in shows original lines)")
         import json as _json
         (work_dir / "dub_transcript.json").write_text(_json.dumps(
@@ -140,7 +140,11 @@ class DubPipeline:
             raise RuntimeError("Full dub needs a TTS synthesizer (pick an engine in the wizard).")
 
         placed: list[tuple[Path, float]] = []
-        total_dur = max((s.end for s in segments), default=0.0)
+        total_dur = max(s.end for s in segments)
+        try:
+            total_dur = max(total_dur, stages.wav_duration(wav))  # keep the closing scene, not just the speech
+        except (wave.Error, EOFError):
+            self.log("NOTE: the length of the original audio is unknown; the dub ends with the last line.")
         count = len(segments)
         for idx, seg in enumerate(segments):
             self._check(f"synthesize {idx + 1}/{count}")
@@ -157,55 +161,34 @@ class DubPipeline:
         timeline = stages.concat_timeline(placed, max(total_dur, 0.1), work_dir / "dub_timeline.wav")
         self._check("timeline")
         prog(88, "built dub timeline")
-        _mix = stages.mix_with_bg
-        _duck = bool(getattr(self.job, "bg_duck", True))
-        try:
-            import inspect as _mi
-            _mparams = set(_mi.signature(_mix).parameters)
-        except (TypeError, ValueError):
-            _mparams = set()
-        if _mparams >= {"spans", "gap_level"}:
-            spans = [(s.start, s.end) for s in segments] if _duck else None
-            mixed = _mix(timeline, bg, self.job.keep_bg_ratio, work_dir / "dub_mixed.wav",
-                         spans=spans,
-                         gap_level=float(getattr(self.job, "bg_gap_ratio", 1.0)) if _duck else None)
-            if _duck and bg is not None:
-                self.log(f"Ducking: bed {float(getattr(self.job, 'bg_gap_ratio', 1.0)):.2f} in gaps "
-                         f"-> {self.job.keep_bg_ratio:.2f} under {len(segments)} lyric spans")
-        else:
-            mixed = _mix(timeline, bg, self.job.keep_bg_ratio, work_dir / "dub_mixed.wav")
+        duck = self.job.bg_duck and _accepts(stages.mix_with_bg, "spans", "gap_level")
+        options = {}
+        if duck:
+            options = {"spans": [(s.start, s.end) for s in segments], "gap_level": float(self.job.bg_gap_ratio)}
+        mixed = stages.mix_with_bg(timeline, bg, self.job.keep_bg_ratio, work_dir / "dub_mixed.wav", **options)
+        if duck and bg is not None:
+            self.log(f"Ducking: bed {self.job.bg_gap_ratio:.2f} in gaps "
+                     f"-> {self.job.keep_bg_ratio:.2f} under {len(segments)} lyric spans")
+        self._check("mix")
         prog(93, "mixed music bed")
 
-        if is_video_input(str(self.job.input)):
-            from . import video as video_mod
-            from .subtitles import build_subtitle_style
-            ext = (self.job.video_output_format or "mp4").lower().lstrip(".")
-            if ext not in {"mp4", "mkv"}:
-                ext = "mp4"
-            out = unique_output(self.job.output_dir / f"{self.job.input.stem}_dubbed_{self.job.target_lang}.{ext}")
-            out.parent.mkdir(parents=True, exist_ok=True)
-            self.log(f"Muxing video (burn-in={'on' if self.job.burn_in else 'off'})…")
-            prog(96, "muxing video")
-            try:
-                style = build_subtitle_style(
-                    getattr(self.job, "subtitle_font_size", 20),
-                    getattr(self.job, "subtitle_font_color", "&H00FFFFFF"),
-                    getattr(self.job, "subtitle_outline", 2),
-                )
-            except ValueError as exc:
-                self.log(f"NOTE: bad subtitle style ({exc}); burning unstyled.")
-                style = None
-            result = video_mod.mux_video(self.job.input, mixed, burn_srt, out, self.job.burn_in, style=style)
-            prog(100, "done")
-            return result
-
-        ext = (self.job.audio_output_format or "mp3").lower().lstrip(".")
-        if ext not in {"mp3", "wav", "ogg"}:
-            ext = "mp3"
+        video = is_video_input(str(self.job.input))
+        ext = self.job.video_output_format if video else self.job.audio_output_format
         out = unique_output(self.job.output_dir / f"{self.job.input.stem}_dubbed_{self.job.target_lang}.{ext}")
         out.parent.mkdir(parents=True, exist_ok=True)
-        prog(96, "exporting audio")
-        result = stages.export_audio(mixed, out)
+        if video:
+            from . import video as video_mod
+            self.log(f"Muxing video (burn-in={'on' if burn_in else 'off'})…")
+            prog(96, "muxing video")
+            style = subtitles.build_subtitle_style(
+                self.job.subtitle_font_size, self.job.subtitle_font_color, self.job.subtitle_outline)
+            result = video_mod.mux_video(self.job.input, mixed, shown_srt, out, burn_in, style=style)
+        else:
+            prog(96, "exporting audio")
+            result = stages.export_audio(mixed, out)
+        sidecar = unique_output(out.with_suffix(".srt"))
+        shutil.copyfile(srt, sidecar)
+        self.log(f"Subtitles: {sidecar}")
         prog(100, "done")
         return result
 

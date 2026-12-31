@@ -107,6 +107,8 @@ def has_libass() -> bool:
     # Cached functional test: 1s color clip with a tiny SRT.
     import tempfile
     from pathlib import Path
+
+    from .subtitles import escape_sub_path
     try:
         with tempfile.TemporaryDirectory(prefix="dub-libass-") as tmp:
             srt = Path(tmp) / "probe.srt"
@@ -115,7 +117,7 @@ def has_libass() -> bool:
             import subprocess
             cmd = [exe, "-hide_banner", "-y", "-f", "lavfi", "-i",
                    "color=c=blue:s=160x120:d=1:r=10",
-                   "-vf", f"subtitles={_escape_sub_path(str(srt))}",
+                   "-vf", f"subtitles={escape_sub_path(str(srt))}",
                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_mp4)]
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
             _libass_cache = proc.returncode == 0 and out_mp4.is_file()
@@ -123,12 +125,6 @@ def has_libass() -> bool:
     except Exception:
         _libass_cache = False
         return False
-
-
-def _escape_sub_path(path: str) -> str:
-    # ffmpeg subtitles filter escaping: backslash, colon, single-quote; drive colon on Windows.
-    p = path.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
-    return f"'{p}'"
 
 
 def has_faster_whisper() -> bool:
@@ -198,7 +194,6 @@ def missing_dependencies(separation_enabled: bool = False, engine: str = "") -> 
     isolated env (scripts/setup_separator_env.sh) and auto-installs on job
     start. Never re-add a pip spec for it (regression: venv pollution).
     """
-    """Structured dep status for the wizard. pip items need no sudo; dicts may."""
     items: list[dict] = []
     items.append({
         "key": "faster-whisper", "label": "Transcription (faster-whisper)",

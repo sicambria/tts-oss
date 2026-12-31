@@ -25,6 +25,9 @@ DEFAULT_DUBBING_SETTINGS: dict[str, object] = {
     "subtitle_outline": 2,
 }
 
+AUDIO_OUTPUT_FORMATS = ("mp3", "wav", "ogg")
+VIDEO_OUTPUT_FORMATS = ("mp4", "mkv")
+
 # Pocket TTS voices only exist for these languages; dubbing into anything
 # else needs Piper or XTTS v2.
 _POCKET_DUB_LANGUAGES = frozenset({"en", "fr", "de", "pt", "it", "es"})
@@ -109,8 +112,11 @@ class DubJob:
             raise ValueError(f"bg_gap_ratio must be a number: {self.bg_gap_ratio!r}") from exc
         if not 0.0 <= gap <= 1.0:
             raise ValueError(f"bg_gap_ratio must be within [0, 1]: {gap}")
-        out_ext = (self.video_output_format if ext in SUPPORTED_VIDEO_EXTS else self.audio_output_format).lower().lstrip(".")
         if self.burn_in and ext in SUPPORTED_AUDIO_EXTS:
             raise ValueError("Burn-in subtitles require a video input/output. Disable burn-in for audio-only.")
-        if out_ext not in {"mp3", "wav", "mp4", "mkv"}:
-            raise ValueError(f"Unsupported output format '{out_ext}'.")
+        if ext in SUPPORTED_VIDEO_EXTS:
+            out_ext, allowed = self.video_output_format, VIDEO_OUTPUT_FORMATS
+        else:
+            out_ext, allowed = self.audio_output_format, AUDIO_OUTPUT_FORMATS
+        if out_ext not in allowed:
+            raise ValueError(f"Unsupported output format '{out_ext}'. Choose from: {', '.join(allowed)}.")

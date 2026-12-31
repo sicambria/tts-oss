@@ -87,8 +87,14 @@ def srt_norm_hash(segments: list[Segment]) -> str:
 
 
 def escape_sub_path(path: str) -> str:
-    p = path.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
-    return f"'{p}'"
+    """Quote a path for an ffmpeg filter argument.
+
+    ffmpeg unescapes twice: the option value needs backslash escapes, and the
+    surrounding filtergraph quotes cannot contain a quote, so each one closes
+    the quoting, adds an escaped quote and reopens it.
+    """
+    option = path.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    return "'" + option.replace("'", "'\\''") + "'"
 
 
 def build_burn_filter(srt: Path, style: str | None = None) -> list[str]:

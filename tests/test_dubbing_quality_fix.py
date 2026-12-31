@@ -337,7 +337,7 @@ def test_separate_cli_fallback(tmp_path, monkeypatch):
         assert "--model_filename" in cmd
         return _sp.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr(_sp, "run", fake_run)
+    monkeypatch.setattr(stages_mod.proc, "run", fake_run)
     vocal, bg = stages_mod.separate_background(tmp_path / "in.wav", tmp_path, True)
     assert vocal.name == "vocals.wav" and bg is not None and bg.name == "bg.wav"
 

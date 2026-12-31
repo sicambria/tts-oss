@@ -2,21 +2,25 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TORCH_CHANNEL="${1:-cpu}"
+TORCH_CHANNEL="cpu"
+WITH_DUBBING=""
 
-case "$TORCH_CHANNEL" in
-  cpu)
-    TORCH_INDEX_URL="https://download.pytorch.org/whl/cpu"
-    ;;
-  cu121)
-    TORCH_INDEX_URL="https://download.pytorch.org/whl/cu121"
-    ;;
-  *)
-    echo "Unsupported torch channel: $TORCH_CHANNEL" >&2
-    echo "Usage: ./setup.sh [cpu|cu121]" >&2
-    exit 1
-    ;;
-esac
+for arg in "$@"; do
+  case "$arg" in
+    cpu|cu121)
+      TORCH_CHANNEL="$arg"
+      ;;
+    --with-dubbing)
+      WITH_DUBBING=1
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      echo "Usage: ./setup.sh [cpu|cu121] [--with-dubbing]" >&2
+      exit 1
+      ;;
+  esac
+done
+TORCH_INDEX_URL="https://download.pytorch.org/whl/$TORCH_CHANNEL"
 
 cd "$ROOT"
 
@@ -72,7 +76,8 @@ elif command -v uv >/dev/null 2>&1; then
   echo "         or set TTS_PYTHON=/path/to/python3.11 first. See KNOWN_ISSUES.md."
   if [ ! -x "$VENV_PYTHON" ] || ! is_compatible_py "$VENV_PYTHON"; then
     rm -rf "$ROOT/.venv"
-    uv venv --python 3.11 "$ROOT/.venv"
+    # --seed adds pip, which the in-app dependency installer needs.
+    uv venv --seed --python 3.11 "$ROOT/.venv"
   fi
   PIP_INSTALL=(uv pip install --python "$VENV_PYTHON")
 else
@@ -83,9 +88,10 @@ fi
 
 "${PIP_INSTALL[@]}" torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url "$TORCH_INDEX_URL"
 "${PIP_INSTALL[@]}" -r requirements.txt
-if [[ "${1:-}" == "--with-dubbing" ]]; then
+if [ -n "$WITH_DUBBING" ]; then
   "${PIP_INSTALL[@]}" -r requirements-dubbing.txt
-  echo "Dubbing extras installed (faster-whisper, NLLB deps, cyhunspell, audio-separator)."
+  echo "Dubbing extras installed (transcription, translation, spellcheck)."
+  echo "Music separation sets itself up the first time you dub with \"Keep original music\"."
 fi
 mkdir -p "$PIPER_VOICE_DIR"
 "$VENV_PYTHON" -m piper.download_voices hu_HU-anna-medium en_US-lessac-medium en_GB-alan-medium --download-dir "$PIPER_VOICE_DIR"
@@ -120,7 +126,7 @@ Version=1.0
 Type=Application
 Name=Local TTS Generator
 Comment=Generate MP3/OGG/WAV from text using local Piper and XTTS voices
-Exec=$ROOT/run.sh
+Exec="$ROOT/run.sh"
 Icon=audio-x-generic
 Terminal=false
 Categories=AudioVideo;Audio;

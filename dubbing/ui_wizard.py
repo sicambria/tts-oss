@@ -6,10 +6,12 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from tkinter import BooleanVar
 from tkinter import DoubleVar
 from tkinter import StringVar
+from tkinter import TclError
 from tkinter import Text
 from tkinter import Toplevel
 from tkinter import filedialog
@@ -21,11 +23,14 @@ from . import SUPPORTED_INPUT_EXTS
 from . import dub_language_code
 from . import dub_language_label
 from . import has_libass
+from . import has_separator
 from . import is_video_input
 from . import missing_dependencies
+from . import proc
 from . import reset_libass_cache
 from .config import DEFAULT_DUBBING_SETTINGS
 from .config import DubJob
+from .voices import piper_voice_for_language
 
 
 def _pct(value: object, default: float = 50.0) -> float:
@@ -144,7 +149,24 @@ def _file_dialog_top(window, func, **kwargs):
             pass
 
 
+@dataclass(frozen=True)
+class VoiceChoice:
+    """Everything the worker needs from the main TTS panel, read on the UI thread."""
+
+    engine_with_clone: str
+    engine_without_clone: str
+    piper_label: str
+    piper_code: str
+    pocket_voice: str
+    speaker_name: str
+    speed: float
+
+
 class DubbingWizard:
+    _job_active = False
+    _install_active = False
+    _poll_id: str | None = None
+
     def __init__(self, app) -> None:
         self.app = app
         self.window = Toplevel(app.root)
@@ -154,32 +176,29 @@ class DubbingWizard:
 
         s = dict(app.settings.get("dubbing", {})) if isinstance(getattr(app, "settings", {}), dict) else {}
         cfg = dub_defaults(s)
-        self.source_lang = StringVar(value=dub_language_label(cfg["source_lang"]))
-        self.target_lang = StringVar(value=dub_language_label(cfg["target_lang"]))
-        self.engine = StringVar(value=cfg["engine"])
-        self.input_path = StringVar(value="")
-        self.burn_in = BooleanVar(value=cfg["burn_in"])
-        self.burn_note = StringVar(value="")
-        self.voice_note = StringVar(value="")
-        self.separation = BooleanVar(value=cfg["separation_enabled"])
-        self.bg_speech = DoubleVar(value=_pct(cfg["keep_bg_ratio"]))
-        self.bg_gap = DoubleVar(value=_pct(cfg["bg_gap_ratio"]))
-        self.bg_duck = BooleanVar(value=cfg["bg_duck"])
-        self.whisper_model = StringVar(value=cfg["whisper_model"])
-        self.audio_format = StringVar(value=cfg["audio_output_format"])
-        self.video_format = StringVar(value=cfg["video_output_format"])
-        self.subtitle_track = StringVar(value=cfg["subtitle_track"])
-        self.subtitle_font_size = StringVar(value=str(cfg["subtitle_font_size"]))
-        self.subtitle_font_color = StringVar(value=cfg["subtitle_font_color"])
-        self.subtitle_outline = StringVar(value=str(cfg["subtitle_outline"]))
+        self.source_lang = StringVar(self.window, value=dub_language_label(cfg["source_lang"]))
+        self.target_lang = StringVar(self.window, value=dub_language_label(cfg["target_lang"]))
+        self.engine = StringVar(self.window, value=cfg["engine"])
+        self.input_path = StringVar(self.window, value="")
+        self.burn_in = BooleanVar(self.window, value=cfg["burn_in"])
+        self.burn_note = StringVar(self.window, value="")
+        self.voice_note = StringVar(self.window, value="")
+        self.separation = BooleanVar(self.window, value=cfg["separation_enabled"])
+        self.bg_speech = DoubleVar(self.window, value=_pct(cfg["keep_bg_ratio"]))
+        self.bg_gap = DoubleVar(self.window, value=_pct(cfg["bg_gap_ratio"]))
+        self.bg_duck = BooleanVar(self.window, value=cfg["bg_duck"])
+        self.whisper_model = StringVar(self.window, value=cfg["whisper_model"])
+        self.audio_format = StringVar(self.window, value=cfg["audio_output_format"])
+        self.video_format = StringVar(self.window, value=cfg["video_output_format"])
+        self.subtitle_track = StringVar(self.window, value=cfg["subtitle_track"])
+        self.subtitle_font_size = StringVar(self.window, value=str(cfg["subtitle_font_size"]))
+        self.subtitle_font_color = StringVar(self.window, value=cfg["subtitle_font_color"])
+        self.subtitle_outline = StringVar(self.window, value=str(cfg["subtitle_outline"]))
         self.stored_output_folder = str(cfg.get("output_folder") or "")
-        try:
-            self.input_path.trace_add("write", lambda *_a: self._refresh())
-        except Exception:
-            pass
+        self.input_path.trace_add("write", lambda *_a: self._refresh())
         self.extra_window: Toplevel | None = None
-        self.status = StringVar(value="Idle — pick an audio/video file.")
-        self.install_status = StringVar(value="")
+        self.status = StringVar(self.window, value="Idle — pick an audio/video file.")
+        self.install_status = StringVar(self.window, value="")
         self.worker: threading.Thread | None = None
         self.installer: threading.Thread | None = None
         self.stop_event = threading.Event()
@@ -197,74 +216,53 @@ class DubbingWizard:
 
     # ----- logging (copy-pasteable) -----
     def _log(self, msg: str) -> None:
+        """Safe from any thread: the UI loop picks lines up from the queue."""
         line = f"[{time.strftime('%H:%M:%S')}] {msg}"
         self.log_lines.append(line)
         self._log_queue.put(line)
 
+    def _post(self, callback) -> None:
+        """Run ``callback`` on the UI thread; a no-op once the app has closed."""
+        try:
+            self.window.after(0, callback)
+        except (RuntimeError, TclError):
+            pass
+
     def _poll_log_queue(self) -> None:
-        try:
-            while True:
-                line = self._log_queue.get_nowait()
-                try:
-                    self.log_text.configure(state="normal")
-                    self.log_text.insert("end", line + "\n")
-                    self.log_text.see("end")
-                    self.log_text.configure(state="disabled")
-                except Exception:
-                    pass
-                self.status.set(line[-220:])
-        except queue.Empty:
-            pass
-        try:
-            while True:
-                pct, label = self._progress_queue.get_nowait()
-                try:
-                    self.progress["value"] = pct
-                except Exception:
-                    pass
-                elapsed = time.time() - self._job_t0 if self._job_t0 else 0.0
-                if pct > 0 and elapsed > 1.0:
-                    eta = elapsed / pct * (100 - pct)
-                    eta_txt = f"ETA {int(eta // 60)}:{int(eta % 60):02d}" if eta >= 1 else "almost done…"
-                else:
-                    eta_txt = "working…"
-                try:
-                    self.eta_label.config(text=f"{pct}% · {label} · {eta_txt}")
-                except Exception:
-                    pass
-        except queue.Empty:
-            pass
-        try:
-            self.window.after(200, self._poll_log_queue)
-        except Exception:
-            pass
+        if not self.window.winfo_exists():
+            return
+        while not self._log_queue.empty():
+            line = self._log_queue.get_nowait()
+            self.log_text.configure(state="normal")
+            self.log_text.insert("end", line + "\n")
+            self.log_text.see("end")
+            self.log_text.configure(state="disabled")
+            self.status.set(line[-220:])
+        while not self._progress_queue.empty():
+            pct, label = self._progress_queue.get_nowait()
+            self.progress["value"] = pct
+            elapsed = time.time() - self._job_t0 if self._job_t0 else 0.0
+            if pct > 0 and elapsed > 1.0:
+                eta = elapsed / pct * (100 - pct)
+                eta_txt = f"ETA {int(eta // 60)}:{int(eta % 60):02d}" if eta >= 1 else "almost done…"
+            else:
+                eta_txt = "working…"
+            self.eta_label.config(text=f"{pct}% · {label} · {eta_txt}")
+        self._poll_id = self.window.after(200, self._poll_log_queue)
 
     def _copy_all(self) -> None:
         text = "\n".join(self.log_lines) or self.status.get()
-        try:
-            self.window.clipboard_clear()
-            self.window.clipboard_append(text)
-            self.install_status.set(f"Copied {len(self.log_lines)} log lines to clipboard.")
-        except Exception as exc:
-            self.install_status.set(f"Copy failed: {exc}")
+        self.window.clipboard_clear()
+        self.window.clipboard_append(text)
+        self.status.set(f"Copied {len(self.log_lines)} log lines to clipboard.")
 
     # ----- dependency panel + one-click pip install (no sudo) -----
+
     def _refresh_deps(self, reset_cache: bool = False) -> None:
         if reset_cache:
-            try:
-                reset_libass_cache()
-            except Exception:
-                pass
-        try:
-            for row in self.dep_tree.get_children():
-                self.dep_tree.delete(row)
-        except Exception:
-            return
-        try:
-            deps = missing_dependencies(bool(self.separation.get()), str(self.engine.get()))
-        except Exception as exc:
-            self._log(f"ERROR checking dependencies: {exc}")
-            return
+            reset_libass_cache()
+        self.dep_tree.delete(*self.dep_tree.get_children())
+        deps = missing_dependencies(bool(self.separation.get()), str(self.engine.get()))
         missing_pip = [d for d in deps if not d["ok"] and d["pip"] and not d["needs_sudo"]]
         for dep in deps:
             if dep["ok"]:
@@ -275,303 +273,240 @@ class DubbingWizard:
                 state = "MISSING (pip)"
             else:
                 state = "MISSING (auto-installs)"
-            try:
-                self.dep_tree.insert("", "end", values=(dep["label"], state, dep["hint"]))
-            except Exception:
-                pass
-        try:
-            if missing_pip and not (self.installer and self.installer.is_alive()):
-                self.install_btn.state(["!disabled"])
-                self.install_status.set(f"{len(missing_pip)} pip package(s) missing — one click installs, no sudo needed.")
-            elif not missing_pip:
-                self.install_btn.state(["disabled"])
-                sudo_missing = [d["label"] for d in deps if not d["ok"] and d["needs_sudo"]]
-                auto_missing = [d["label"] for d in deps if not d["ok"] and not d["pip"] and not d["needs_sudo"]]
-                if sudo_missing:
-                    self.install_status.set("Pip deps OK. System item(s) still missing (need sudo, see hint — copy the command).")
-                elif auto_missing:
-                    self.install_status.set(f"Pip deps OK. {', '.join(auto_missing)} auto-install on dub start (logged).")
-                else:
-                    self.install_status.set("All dependencies OK.")
-            self._update_deps_visibility(deps)
-            self._refresh()
-        except Exception:
-            pass
+            self.dep_tree.insert("", "end", values=(dep["label"], state, dep["hint"]))
+        can_install = bool(missing_pip) and not self._install_active
+        self.install_btn.state(["!disabled" if can_install else "disabled"])
+        if can_install:
+            self.install_status.set(f"{len(missing_pip)} pip package(s) missing — one click installs, no sudo needed.")
+        elif not missing_pip:
+            sudo_missing = [d["label"] for d in deps if not d["ok"] and d["needs_sudo"]]
+            auto_missing = [d["label"] for d in deps if not d["ok"] and not d["pip"] and not d["needs_sudo"]]
+            if sudo_missing:
+                self.install_status.set("Pip deps OK. System item(s) still missing (need sudo, see hint — copy the command).")
+            elif auto_missing:
+                self.install_status.set(f"Pip deps OK. {', '.join(auto_missing)} auto-install on dub start (logged).")
+            else:
+                self.install_status.set("All dependencies OK.")
+        self._update_deps_visibility(deps)
+        self._refresh()
 
     def _update_deps_visibility(self, deps: list[dict]) -> None:
-        try:
-            all_ok = bool(deps) and all(d.get("ok") for d in deps)
-        except Exception:
-            return
+        # Parts that set themselves up during the first dub need nothing from the person.
+        all_ok = all(d["ok"] or not (d["pip"] or d["needs_sudo"]) for d in deps)
         if not all_ok:
-            try:
-                self._deps_user_shown = False
-            except Exception:
-                pass
-            self._set_deps_visible(True, show_toggle=False)
-        else:
-            if getattr(self, "_deps_user_shown", False):
-                self._set_deps_visible(True, show_toggle=True)
-            else:
-                self._set_deps_visible(False, show_toggle=True)
+            self._deps_user_shown = False
+        self._set_deps_visible(not all_ok or self._deps_user_shown, show_toggle=all_ok)
 
     def _set_deps_visible(self, visible: bool, show_toggle: bool = True) -> None:
         self._deps_visible = visible
-        try:
-            frame = getattr(self, "dep_frame", None)
-            if frame is not None:
-                if visible:
-                    frame.pack(fill="x", pady=(0, 8))
-                else:
-                    frame.pack_forget()
-        except Exception:
-            pass
-        try:
-            btn = getattr(self, "dep_toggle_btn", None)
-            if btn is not None:
-                if show_toggle and not visible:
-                    btn.pack(side="right")
-                    try:
-                        btn.configure(text="Show dependencies")
-                    except Exception:
-                        pass
-                elif show_toggle and visible and getattr(self, "_deps_user_shown", False):
-                    btn.pack(side="right")
-                    try:
-                        btn.configure(text="Hide dependencies")
-                    except Exception:
-                        pass
-                elif not show_toggle:
-                    btn.pack_forget()
-        except Exception:
-            pass
+        if visible:
+            self.dep_frame.pack(fill="x", pady=(0, 8), before=self.input_row)
+        else:
+            self.dep_frame.pack_forget()
+        if show_toggle:
+            self.dep_toggle_btn.configure(text="Hide setup" if visible else "Show setup")
+            self.dep_toggle_btn.pack(side="right")
+        else:
+            self.dep_toggle_btn.pack_forget()
 
     def _toggle_deps(self) -> None:
-        try:
-            visible = not bool(getattr(self, "_deps_visible", True))
-            self._deps_user_shown = visible
-            self._set_deps_visible(visible, show_toggle=True)
-        except Exception:
-            pass
+        self._deps_user_shown = not self._deps_visible
+        self._set_deps_visible(self._deps_user_shown)
 
     def _install_pip_deps(self) -> None:
-        if self.installer and self.installer.is_alive():
+        if self._install_active:
             return
-        try:
-            from . import pip_missing_specs
-            specs = pip_missing_specs(bool(self.separation.get()), str(self.engine.get()))
-        except Exception as exc:
-            self._log(f"ERROR resolving pip specs: {exc}")
-            return
+        from . import pip_missing_specs
+        specs = pip_missing_specs(bool(self.separation.get()), str(self.engine.get()))
         if not specs:
             self.install_status.set("Nothing pip-installable is missing.")
             return
+        self._install_active = True
+        self.install_btn.state(["disabled"])
         self.install_status.set(f"Installing: {' '.join(specs)} …")
-        self._log(f"INSTALL: {sys.executable} -m pip install {' '.join(specs)}")
         self.installer = threading.Thread(target=self._run_pip_install, args=(specs,), daemon=True)
         self.installer.start()
 
     def _run_pip_install(self, specs: list[str]) -> None:
-        from . import CYHUNSPELL_SUDO_HINT
-        from . import is_cyhunspell_build_failure
-        try:
-            self.window.after(0, lambda: self.install_btn.state(["disabled"]))
-        except Exception:
-            pass
         failed: list[str] = []
-        for spec in specs:
-            self._log(f"INSTALL: {spec}")
-            try:
-                proc = subprocess.Popen(
-                    [sys.executable, "-m", "pip", "install", "--progress-bar", "off",
-                     "--no-input", *spec.split()],
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
-                )
-                output_lines: list[str] = []
-                assert proc.stdout is not None
-                for line in proc.stdout:
-                    clean = line.rstrip()
-                    if clean:
-                        output_lines.append(clean)
-                        self._log_queue.put("pip: " + clean[-500:])
-                proc.wait(timeout=1800)
-                if proc.returncode == 0:
+        try:
+            for spec in specs:
+                self._log(f"INSTALL: {sys.executable} -m pip install {spec}")
+                try:
+                    result = proc.run([sys.executable, "-m", "pip", "install", "--progress-bar", "off", "--no-input", spec],
+                                      timeout=3600, on_line=lambda line: self._log("pip: " + line[-500:]))
+                except (OSError, RuntimeError) as exc:
+                    failed.append(spec)
+                    self._log(f"ERROR installing {spec} (no sudo was used): {exc}. Copy this log for help.")
+                    continue
+                if result.returncode == 0:
                     self._log(f"OK: {spec} installed.")
                 else:
                     failed.append(spec)
-                    tail = "\n".join(output_lines[-15:])
-                    self._log(f"ERROR: pip exited code {proc.returncode} for {spec}.")
-                    if tail:
-                        self._log(f"pip tail for {spec}: ... {tail[-2000:]}")
-                    if "cyhunspell" in spec and is_cyhunspell_build_failure(tail):
-                        self._log(f"CYHUNSPELL BUILD FAILURE: {CYHUNSPELL_SUDO_HINT}")
-            except Exception as exc:
-                failed.append(spec)
-                self._log(f"ERROR installing {spec} (no sudo was used): {exc}. Copy this log for help.")
-        if not failed:
-            self._log("INSTALL OK — re-checking dependencies.")
-        else:
-            ok = [s for s in specs if s not in failed]
-            if ok:
-                self._log(f"PARTIAL: installed [{', '.join(ok)}]; failed [{', '.join(failed)}] — dubbing works, failed parts stay disabled.")
+                    self._log(f"ERROR: pip exited with code {result.returncode} for {spec}; its messages are above.")
+            if not failed:
+                self._log("INSTALL OK — re-checking dependencies.")
             else:
-                self._log(f"ERROR: all failed [{', '.join(failed)}]. Copy this log for help.")
-        try:
-            self.window.after(0, lambda: self._refresh_deps(reset_cache=True))
-        except Exception:
-            pass
-        try:
-            self.window.after(0, self._on_job_done)
-        except Exception:
-            pass
+                ok = [s for s in specs if s not in failed]
+                self._log(f"Installed: {', '.join(ok) or 'none'}. Not installed: {', '.join(failed)}. "
+                          "You can try again; copying this log helps when asking for support.")
+        finally:
+            self._post(self._on_install_done)
 
-    def _build_ui(self) -> None:  # pragma: no cover
-        f = ttk.Frame(self.window, padding=12)
+    def _on_install_done(self) -> None:
+        self._install_active = False
+        self._refresh_deps(reset_cache=True)
+        self._update_title()
+
+    def _build_ui(self) -> None:
+        from app import add_context_menu
+        from app import set_button_icon
+
+        f = ttk.Frame(self.window, padding=16)
         f.pack(fill="both", expand=True)
         header = ttk.Frame(f)
         header.pack(fill="x")
-        ttk.Label(header, text="Dubbing Studio", font=("TkDefaultFont", 14, "bold")).pack(side="left", anchor="w")
-        self.dep_toggle_btn = ttk.Button(header, text="Show dependencies", command=self._toggle_deps)
-        self.dep_toggle_btn.pack(side="right")
-        self.dep_toggle_btn.pack_forget()
-        ttk.Label(f, text="Dub audio or video into another language. The original is transcribed, "
-                  "translated, then re-voiced with your chosen TTS engine while the music is kept.",
-                  wraplength=900).pack(anchor="w", pady=(0, 8))
+        ttk.Label(header, text="Dubbing Studio", style="Title.TLabel").pack(side="left")
+        self.dep_toggle_btn = ttk.Button(header, text="Show setup", command=self._toggle_deps)
+        ttk.Label(f, text="Give a recording a voice in another language. The original is transcribed, translated "
+                  "and spoken again, while its music is kept.", style="Hint.TLabel",
+                  wraplength=880).pack(anchor="w", pady=(2, 12))
 
-        dep_frame = ttk.LabelFrame(f, text="Dependencies (one-click pip install, no sudo)", padding=8)
-        dep_frame.pack(fill="x", pady=(0, 8))
+        dep_frame = ttk.LabelFrame(f, text="Setup", padding=10)
+        dep_frame.pack(fill="x", pady=(0, 12))
         self.dep_frame = dep_frame
         self.dep_tree = ttk.Treeview(dep_frame, columns=("component", "status", "hint"),
-                                     show="headings", height=5)
-        self.dep_tree.heading("component", text="Component")
-        self.dep_tree.heading("status", text="Status")
-        self.dep_tree.heading("hint", text="How to fix")
-        self.dep_tree.column("component", width=280)
-        self.dep_tree.column("status", width=170)
-        self.dep_tree.column("hint", width=430)
+                                     show="headings", height=5, selectmode="none")
+        for column, title, width in (("component", "Component", 290), ("status", "Status", 170),
+                                     ("hint", "How to set it up", 460)):
+            self.dep_tree.heading(column, text=title, anchor="w")
+            self.dep_tree.column(column, width=width)
         self.dep_tree.pack(fill="x")
+        ttk.Label(dep_frame, textvariable=self.install_status, wraplength=880).pack(anchor="w", pady=(8, 0))
         dep_btns = ttk.Frame(dep_frame)
-        dep_btns.pack(fill="x", pady=(6, 0))
-        self.install_btn = ttk.Button(dep_btns, text="Install missing pip packages (no sudo)",
-                                      command=self._install_pip_deps)
+        dep_btns.pack(fill="x", pady=(8, 0))
+        self.install_btn = ttk.Button(dep_btns, text="Install missing packages", command=self._install_pip_deps)
         self.install_btn.pack(side="left")
-        ttk.Button(dep_btns, text="Re-check", command=lambda: self._refresh_deps(reset_cache=True)).pack(side="left", padx=6)
-        ttk.Button(dep_btns, text="Copy all messages", command=self._copy_all).pack(side="left", padx=6)
-        ttk.Label(dep_btns, textvariable=self.install_status, wraplength=500).pack(side="left", padx=8)
+        ttk.Button(dep_btns, text="Check again",
+                   command=lambda: self._refresh_deps(reset_cache=True)).pack(side="left", padx=8)
 
-        row = ttk.Frame(f)
-        row.pack(fill="x", pady=4)
-        ttk.Entry(row, textvariable=self.input_path).pack(side="left", fill="x", expand=True)
-        self.browse_btn = ttk.Button(row, text="Browse…", command=self._browse)
-        self.browse_btn.pack(side="left", padx=6)
-        opts = ttk.Frame(f)
-        opts.pack(fill="x", pady=4)
+        # Bottom controls are packed first so a small window shortens the log, never the buttons.
+        run_row = ttk.Frame(f)
+        run_row.pack(side="bottom", fill="x", pady=(12, 0))
+        self.full_btn = ttk.Button(run_row, text="Generate dubbed version", style="Accent.TButton",
+                                   command=self._start)
+        self.stop_btn = ttk.Button(run_row, text="Stop", command=self._on_stop)
+        self.open_file_btn = ttk.Button(run_row, text="Open file", command=self._open_file)
+        self.open_folder_btn = ttk.Button(run_row, text="Open folder", command=self._open_folder)
+        self.close_btn = ttk.Button(run_row, text="Close", command=self._on_close)
+        for button in (self.full_btn, self.stop_btn, self.open_file_btn, self.open_folder_btn):
+            button.pack(side="left", padx=(0, 8))
+        self.close_btn.pack(side="right")
+
+        form = ttk.Frame(f)
+        form.pack(fill="x")
+        self.input_row = form
+        form.columnconfigure(1, weight=1)
+
+        def caption(row: int, text: str) -> None:
+            ttk.Label(form, text=text).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=5)
+
+        caption(0, "Audio or video file")
+        input_entry = ttk.Entry(form, textvariable=self.input_path)
+        input_entry.grid(row=0, column=1, sticky="ew", pady=4)
+        self.browse_btn = ttk.Button(form, text="Browse…", command=self._browse)
+        self.browse_btn.grid(row=0, column=2, padx=(8, 0))
+
+        caption(1, "Languages")
+        opts = ttk.Frame(form)
+        opts.grid(row=1, column=1, columnspan=2, sticky="w", pady=4)
         lang_values = [dub_language_label(c) for c in DUBBING_LANGUAGES]
-        ttk.Label(opts, text="From").pack(side="left")
         self.source_combo = ttk.Combobox(opts, textvariable=self.source_lang, values=lang_values,
                                          width=18, state="readonly")
-        self.source_combo.pack(side="left", padx=6)
-        ttk.Label(opts, text="To").pack(side="left")
+        self.source_combo.pack(side="left")
+        ttk.Label(opts, text="to").pack(side="left", padx=8)
         self.target_combo = ttk.Combobox(opts, textvariable=self.target_lang, values=lang_values,
                                          width=18, state="readonly")
-        self.target_combo.pack(side="left", padx=6)
-        ttk.Label(opts, text="Engine").pack(side="left")
-        ttk.Combobox(opts, textvariable=self.engine, values=["XTTS v2", "Auto", "Piper", "Pocket TTS"],
-                     width=12, state="readonly").pack(side="left", padx=6)
+        self.target_combo.pack(side="left")
+        ttk.Label(opts, text="Engine").pack(side="left", padx=(24, 8))
+        ttk.Combobox(opts, textvariable=self.engine, values=["Auto", "XTTS v2", "Piper", "Pocket TTS"],
+                     width=12, state="readonly").pack(side="left")
         self.engine.trace_add("write", lambda *_a: self._refresh_deps())
-        ttk.Checkbutton(opts, text="Keep original music (recommended)",
-                        variable=self.separation, command=self._refresh_deps).pack(side="left", padx=6)
-        self.burn_btn = ttk.Checkbutton(f, text="Burn subtitles into video", variable=self.burn_in)
-        self.burn_btn.pack(anchor="w", pady=4)
-        ttk.Label(f, textvariable=self.burn_note, wraplength=900).pack(anchor="w")
-        ttk.Label(f, textvariable=self.voice_note, wraplength=900).pack(anchor="w", pady=(0, 4))
-        mus_row = ttk.Frame(f)
-        mus_row.pack(fill="x", pady=4)
-        ttk.Label(mus_row, text="Music level under speech").pack(side="left")
-        ttk.Scale(mus_row, from_=0, to=100, variable=self.bg_speech,
-                  orient="horizontal", length=140).pack(side="left", padx=6)
-        ttk.Label(mus_row, text="Music level in gaps").pack(side="left")
-        ttk.Scale(mus_row, from_=0, to=100, variable=self.bg_gap,
-                  orient="horizontal", length=140).pack(side="left", padx=6)
-        ttk.Checkbutton(mus_row, text="Adaptive ducking (dip under voice, swell in gaps)",
-                        variable=self.bg_duck).pack(side="left", padx=6)
-        out_row = ttk.Frame(f)
-        out_row.pack(fill="x", pady=4)
-        ttk.Label(out_row, text="Output folder").pack(side="left")
-        try:
-            if self.stored_output_folder:
-                default_out = self.stored_output_folder
-            else:
-                default_out = str(self.app.settings.get("paths", {}).get("output_folder", Path.cwd() / "output"))
-        except Exception:
-            default_out = str(Path.cwd() / "output")
-        self.output_folder = StringVar(value=default_out)
-        ttk.Entry(out_row, textvariable=self.output_folder).pack(side="left", fill="x", expand=True, padx=6)
-        self.browse_out_btn = ttk.Button(out_row, text="Browse…", command=self._browse_out)
-        self.browse_out_btn.pack(side="left")
-        run_row = ttk.Frame(f)
-        run_row.pack(fill="x", pady=4)
-        self.full_btn = ttk.Button(run_row, text="Generate dubbed version", command=self._start)
-        self.full_btn.pack(side="left")
-        self.stop_btn = ttk.Button(run_row, text="Stop", command=self._on_stop)
-        self.stop_btn.pack(side="left", padx=6)
-        self.extra_btn = ttk.Button(run_row, text="Extra options…", command=self._open_extra_options)
-        self.extra_btn.pack(side="left", padx=6)
-        self.open_file_btn = ttk.Button(run_row, text="Open file", command=self._open_file)
-        self.open_file_btn.pack(side="left", padx=6)
-        self.open_folder_btn = ttk.Button(run_row, text="Open folder", command=self._open_folder)
-        self.open_folder_btn.pack(side="left", padx=6)
-        prog_row = ttk.Frame(f)
-        prog_row.pack(fill="x", pady=4)
-        self.progress = ttk.Progressbar(prog_row, orient="horizontal", mode="determinate", maximum=100)
-        self.progress.pack(side="left", fill="x", expand=True)
-        self.eta_label = ttk.Label(prog_row, text="", width=28)
-        self.eta_label.pack(side="left", padx=8)
+        self.target_lang.trace_add("write", lambda *_a: self._refresh())
+        ttk.Label(form, textvariable=self.voice_note, style="Hint.TLabel", wraplength=760).grid(
+            row=2, column=1, columnspan=2, sticky="w", pady=(0, 6))
 
-        log_frame = ttk.LabelFrame(f, text="Log", padding=6)
-        log_frame.pack(fill="both", expand=True, pady=4)
-        self.log_text = Text(log_frame, height=10, wrap="word", state="disabled")
-        self.log_text.pack(side="left", fill="both", expand=True)
+        caption(3, "Music")
+        music = ttk.Frame(form)
+        music.grid(row=3, column=1, columnspan=2, sticky="w")
+        ttk.Checkbutton(music, text="Keep the original music", variable=self.separation,
+                        command=self._refresh_deps).pack(side="left")
+        ttk.Checkbutton(music, text="Lower it while someone speaks", variable=self.bg_duck).pack(side="left", padx=16)
+        levels = ttk.Frame(form)
+        levels.grid(row=4, column=1, columnspan=2, sticky="w", pady=(2, 6))
+        for text, variable in (("Volume under speech", self.bg_speech), ("Volume between lines", self.bg_gap)):
+            ttk.Label(levels, text=text, style="Hint.TLabel").pack(side="left")
+            ttk.Scale(levels, from_=0, to=100, variable=variable, orient="horizontal",
+                      length=150).pack(side="left", padx=(8, 20))
+
+        caption(5, "Subtitles")
+        subs = ttk.Frame(form)
+        subs.grid(row=5, column=1, columnspan=2, sticky="w")
+        self.burn_btn = ttk.Checkbutton(subs, text="Burn into the picture", variable=self.burn_in)
+        self.burn_btn.pack(side="left")
+        ttk.Label(subs, textvariable=self.burn_note, style="Hint.TLabel", wraplength=560).pack(side="left", padx=12)
+
+        caption(6, "Save to folder")
+        default_out = (self.stored_output_folder or self.app.settings.get("paths", {}).get("output_folder")
+                       or Path.cwd() / "output")
+        self.output_folder = StringVar(self.window, value=str(default_out))
+        output_entry = ttk.Entry(form, textvariable=self.output_folder)
+        output_entry.grid(row=6, column=1, sticky="ew", pady=4)
+        self.browse_out_btn = ttk.Button(form, text="Browse…", command=self._browse_out)
+        self.browse_out_btn.grid(row=6, column=2, padx=(8, 0))
+        self.extra_btn = ttk.Button(form, text="More options…", command=self._open_extra_options)
+        self.extra_btn.grid(row=7, column=1, sticky="w", pady=(8, 0))
+
+        prog_row = ttk.Frame(f)
+        prog_row.pack(fill="x", pady=(14, 0))
+        prog_row.columnconfigure(0, weight=1)
+        # width=1 lets a long message be cut at the edge instead of widening the window.
+        ttk.Label(prog_row, textvariable=self.status, width=1).grid(row=0, column=0, sticky="ew")
+        self.eta_label = ttk.Label(prog_row, text="", style="Hint.TLabel")
+        self.eta_label.grid(row=0, column=1, padx=(8, 0))
+        self.progress = ttk.Progressbar(prog_row, orient="horizontal", mode="determinate", maximum=100)
+        self.progress.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+
+        log_head = ttk.Frame(f)
+        log_head.pack(fill="x", pady=(12, 4))
+        ttk.Label(log_head, text="Log").pack(side="left")
+        ttk.Button(log_head, text="Copy log", padding=(8, 2), command=self._copy_all).pack(side="right")
+        log_frame = ttk.Frame(f)
+        log_frame.pack(fill="both", expand=True)
+        self.log_text = Text(log_frame, height=4, width=1, wrap="word", state="disabled", padx=10, pady=8)
         sb = ttk.Scrollbar(log_frame, command=self.log_text.yview)
-        sb.pack(side="right", fill="y")
+        sb.pack(side="right", fill="y", padx=(4, 0))
+        self.log_text.pack(side="left", fill="both", expand=True)
         self.log_text.configure(yscrollcommand=sb.set)
 
-        ttk.Label(f, textvariable=self.status, wraplength=900).pack(anchor="w", pady=2)
-        self.close_btn = ttk.Button(f, text="Close", command=self._on_close)
-        self.close_btn.pack(anchor="e")
-        self._apply_icons()
+        for widget in (input_entry, output_entry, self.log_text):
+            add_context_menu(widget)
+        for button, kind in (
+            (self.full_btn, "generate"), (self.stop_btn, "stop"), (self.browse_btn, "browse"),
+            (self.browse_out_btn, "folder"), (self.open_folder_btn, "folder"), (self.open_file_btn, "resume"),
+            (self.extra_btn, "options"),
+        ):
+            button.configure(compound="left", text=f" {button.cget('text')}")
+            set_button_icon(button, kind, on_accent=button is self.full_btn)
+        self.window.minsize(900, 680)
+        self.window.bind("<Escape>", self._on_escape)
         self._update_run_buttons()
-        self._refresh()
 
-    def _apply_icons(self) -> None:
-        """Primary action buttons get text+icon; headless-safe (text-only fallback)."""
-        try:
-            from app import make_playback_icon
-        except Exception:
-            return
-        try:
-            pairs = [
-                (getattr(self, "full_btn", None), "generate"),
-                (getattr(self, "stop_btn", None), "stop"),
-                (getattr(self, "browse_btn", None), "browse"),
-                (getattr(self, "browse_out_btn", None), "folder"),
-                (getattr(self, "open_file_btn", None), "folder"),
-                (getattr(self, "open_folder_btn", None), "folder"),
-                (getattr(self, "extra_btn", None), "options"),
-                (getattr(self, "close_btn", None), "close"),
-            ]
-            self._icons: dict[str, object] = {}
-            for btn, kind in pairs:
-                if btn is None:
-                    continue
-                try:
-                    icon = make_playback_icon(self.window, kind)
-                    btn.configure(image=icon, compound="left")
-                    self._icons[kind] = icon
-                except Exception:
-                    continue
-        except Exception:
-            pass
+    def _on_escape(self, _event=None) -> str:
+        """Escape closes the window; a running dub is never dropped by one keypress."""
+        if not (self._job_active or self._install_active):
+            self._on_close()
+        return "break"
 
     def _refresh(self) -> None:
         """Enable/disable burn-in without destroying user intent.
@@ -581,70 +516,64 @@ class DubbingWizard:
         but the saved ``burn_in`` choice is preserved; only a *known audio*
         input forces it off, since ``DubJob.validate`` rejects that combo.
         """
-        try:
-            raw = str(self.input_path.get())
-        except Exception:
-            raw = ""
-        has_input = bool(raw.strip())
-        video = has_input and is_video_input(raw)
-        audio = has_input and Path(raw).suffix.lower() in SUPPORTED_AUDIO_EXTS
-        try:
-            libass = bool(has_libass())
-        except Exception:
-            libass = False
-        if video and libass:
-            ok, note = True, ""
-        elif not has_input:
-            ok, note = False, "Pick a video file to enable burn-in (choice kept)."
+        raw = self.input_path.get().strip()
+        audio = Path(raw).suffix.lower() in SUPPORTED_AUDIO_EXTS
+        if not raw:
+            note = "Pick a video file to enable burn-in (choice kept)."
         elif audio:
-            ok, note = False, "Burn-in needs a video input — audio-only dub."
-        elif not libass:
-            ok, note = False, "Burn-in needs the libass ffmpeg filter (see Dependencies)."
+            note = "Burn-in needs a video input — audio-only dub."
+            self.burn_in.set(False)
+        elif not is_video_input(raw):
+            note = "Burn-in needs a supported video file."
+        elif not has_libass():
+            note = ("This ffmpeg cannot burn in subtitles (libass is missing, see Dependencies). "
+                    "They will be added as a track you can switch on in your player instead.")
         else:
-            ok, note = False, "Burn-in needs a supported video file."
-        try:
-            self.burn_btn.state(["!disabled"] if ok else ["disabled"])
-        except Exception:
-            pass
-        if not ok and audio:
-            try:
-                self.burn_in.set(False)
-            except Exception:
-                pass
-        try:
-            self.burn_note.set(note)
-        except Exception:
-            pass
-        try:
+            note = ""
+        self.burn_btn.state(["disabled" if note else "!disabled"])
+        self.burn_note.set(note)
+        if self.app is not None:
             self.voice_note.set(self._voice_summary())
-        except Exception:
-            pass
+
+    def _voice_choice(self, engine: str, language: str) -> VoiceChoice:
+        """Read the main TTS panel (UI thread only) and match it to the target language."""
+        from app import DEFAULT_SPEAKER
+        from app import ENGINE_PIPER
+        from app import is_pocket_default_voice
+        from app import pocket_default_voice
+        from app import select_engine
+        options = self.app.piper_voice_options
+        with_clone = select_engine(engine, language, True, options)
+        without_clone = select_engine(engine, language, False, options)
+        label = code = ""
+        if ENGINE_PIPER in (with_clone, without_clone):
+            saved = self.app.settings.get("default_piper_voice_by_language", {}).get(language, "")
+            label, code = piper_voice_for_language(options, language, (self.app.piper_voice_label.get(), saved))
+        pocket = self.app.pocket_voice.get().strip()
+        if is_pocket_default_voice(pocket):
+            pocket = pocket_default_voice(language)
+        return VoiceChoice(
+            engine_with_clone=with_clone, engine_without_clone=without_clone,
+            piper_label=label, piper_code=code, pocket_voice=pocket,
+            speaker_name=self.app.speaker_name.get().strip() or DEFAULT_SPEAKER,
+            speed=round(float(self.app.speed.get()), 1),
+        )
 
     def _voice_summary(self) -> str:
-        """Read-only note: the dub voice/speed come from the main TTS panel."""
+        """Read-only note: which voice will speak, and how fast."""
+        from app import ENGINE_PIPER
+        from app import ENGINE_XTTS
         try:
-            engine = str(self.engine.get()).strip() or "XTTS v2"
-        except Exception:
-            engine = "XTTS v2"
-        desc = "clone of input (auto)"
-        try:
-            low = engine.lower()
-            if "pocket" in low:
-                desc = str(self.app.pocket_voice.get()).strip() or "default"
-            elif "piper" in low:
-                desc = str(self.app.piper_voice_label.get()).strip() or "default"
-            elif "xtts" in low:
-                desc = "clone of input (auto)"
-            else:
-                desc = str(self.app.speaker_name.get()).strip() or "default"
-        except Exception:
-            pass
-        try:
-            speed = round(float(self.app.speed.get()), 1)
-        except Exception:
-            speed = 1.0
-        return (f"Voice: {engine} / {desc} · Speed {speed}x — "
-                "from the main TTS panel (clone ref auto-derived from input).")
+            voice = self._voice_choice(self.engine.get(), dub_language_code(self.target_lang.get()))
+        except ValueError as exc:
+            return str(exc)
+        engine = voice.engine_with_clone
+        if engine == ENGINE_XTTS:
+            desc = "clone of input (auto)"
+        else:
+            desc = voice.piper_label if engine == ENGINE_PIPER else voice.pocket_voice
+        return (f"Voice: {engine} / {desc} · Speed {voice.speed}x — "
+                "from the main TTS panel, matched to the target language.")
 
     def _browse(self) -> None:
         exts = " ".join(f"*{e}" for e in sorted(SUPPORTED_INPUT_EXTS))
@@ -662,12 +591,9 @@ class DubbingWizard:
 
     def _open_extra_options(self) -> None:
         """Advanced settings in a separate window (keeps the main UI lean)."""
-        try:
-            if self.extra_window is not None and self.extra_window.winfo_exists():
-                self.extra_window.lift()
-                return
-        except Exception:
-            pass
+        if self.extra_window is not None and self.extra_window.winfo_exists():
+            self.extra_window.lift()
+            return
         win = Toplevel(self.window)
         win.transient(self.window)
         win.title("Dubbing Studio — extra options")
@@ -675,7 +601,7 @@ class DubbingWizard:
         self.extra_window = win
         f = ttk.Frame(win, padding=12)
         f.pack(fill="both", expand=True)
-        ttk.Label(f, text="Extra options", font=("TkDefaultFont", 12, "bold")).pack(anchor="w")
+        ttk.Label(f, text="Extra options", style="Title.TLabel").pack(anchor="w")
         ttk.Label(f, text="Changes apply immediately; they are saved when the wizard closes.",
                   wraplength=500).pack(anchor="w", pady=(0, 8))
 
@@ -705,26 +631,23 @@ class DubbingWizard:
         ttk.Entry(r, textvariable=self.subtitle_font_color, width=16).pack(side="left")
         r = _row("Burned subtitle outline (0–4)")
         ttk.Entry(r, textvariable=self.subtitle_outline, width=8).pack(side="left")
-        try:
-            from .stages import nllb_model_id
-            nllb = nllb_model_id()
-        except Exception:
-            nllb = "facebook/nllb-200-1.3B"
-        ttk.Label(f, text=f"Translation model: {nllb} (override with DUB_NLLB_MODEL)",
+        from .stages import nllb_model_id
+        ttk.Label(f, text=f"Translation model: {nllb_model_id()} (override with DUB_NLLB_MODEL)",
                   wraplength=500).pack(anchor="w", pady=(12, 0))
         ttk.Button(f, text="Close", command=win.destroy).pack(anchor="e", pady=(12, 0))
-        try:
-            win.protocol("WM_DELETE_WINDOW", win.destroy)
-        except Exception:
-            pass
 
     def _start(self) -> None:
-        if self.worker and self.worker.is_alive():
+        if self._job_active:
+            return
+        source = self.input_path.get().strip()
+        if not Path(source).is_file():
+            self._log(f"This file could not be found: {source}" if source
+                      else "Please choose an audio or video file first.")
             return
         try:
             out_dir = Path(self.output_folder.get()).expanduser()
             out_dir.mkdir(parents=True, exist_ok=True)
-            job = DubJob(input=Path(self.input_path.get()),
+            job = DubJob(input=Path(source),
                          source_lang=dub_language_code(self.source_lang.get()),
                          target_lang=dub_language_code(self.target_lang.get()),
                          engine=self.engine.get(),
@@ -742,232 +665,141 @@ class DubbingWizard:
                          bg_gap_ratio=round(float(self.bg_gap.get()) / 100.0, 2),
                          bg_duck=bool(self.bg_duck.get()))
             job.validate()
-        except Exception as exc:
+            voice = self._voice_choice(job.engine, job.target_lang)
+        except (OSError, ValueError, TclError) as exc:
             self._log(f"ERROR: {exc}")
             return
         self.stop_event.clear()
-        self._log("Working… (models download on first use after confirmation)")
+        self._log("Working… (models are downloaded on first use)")
         self._job_t0 = time.time()
-        try:
-            self.progress["value"] = 0
-            self.eta_label.config(text="0% · starting · …")
-        except Exception:
-            pass
+        self.progress["value"] = 0
+        self.eta_label.config(text="0% · starting · …")
+        # An explicit flag: a worker thread still counts as alive while its
+        # last callback runs, so is_alive() would leave the buttons stuck.
+        self._job_active = True
         self._update_run_buttons()
-        self.worker = threading.Thread(target=self._run_job, args=(job,), daemon=True)
+        self.worker = threading.Thread(target=self._run_job, args=(job, voice), daemon=True)
         self.worker.start()
 
-    def _job_running(self) -> bool:
-        try:
-            return bool(self.worker is not None and self.worker.is_alive())
-        except Exception:
-            return False
-
-    def _installer_running(self) -> bool:
-        try:
-            return bool(self.installer is not None and self.installer.is_alive())
-        except Exception:
-            return False
-
     def _update_run_buttons(self) -> None:
-        running = self._job_running()
-        has_out = bool(getattr(self, "last_output", ""))
-        for name, enabled_when in (("full_btn", not running),
-                                   ("stop_btn", running),
-                                   ("open_file_btn", not running and has_out),
-                                   ("open_folder_btn", not running)):
-            try:
-                btn = getattr(self, name, None)
-                if btn is not None:
-                    btn.state(["!disabled"] if enabled_when else ["disabled"])
-            except Exception:
-                pass
+        running = self._job_active
+        for btn, enabled in ((self.full_btn, not running),
+                             (self.stop_btn, running and not self.stop_event.is_set()),
+                             (self.open_file_btn, not running and bool(self.last_output)),
+                             (self.open_folder_btn, not running)):
+            btn.state(["!disabled" if enabled else "disabled"])
+
+    def _update_title(self) -> None:
+        if self._job_active or self._install_active:
+            self.window.title("Dubbing Studio — working… (close hides, job keeps running)")
+        else:
+            self.window.title("Dubbing Studio — audio/video to dubbed version")
 
     def _on_stop(self) -> None:
         self.stop_event.set()
-        self._log("Stopping… (finishes the current step, then stops)")
+        self._update_run_buttons()
+        self._log("Stopping… a sentence being spoken or a model being loaded finishes first.")
 
     def _on_job_done(self) -> None:
+        self._job_active = False
         self._update_run_buttons()
-        try:
-            if self._job_running() or self._installer_running():
-                self.window.title("Dubbing Studio — working… (close hides, job keeps running)")
-            else:
-                self.window.title("Dubbing Studio — audio/video to dubbed version")
-        except Exception:
-            pass
+        self._update_title()
 
-    def _app_synthesizer(self, work_dir: Path, job: DubJob, ref_wav: str):
-        """Build text->wav using the host app's TTS services (no app import).
+    def _app_synthesizer(self, job: DubJob, voice: VoiceChoice, ref_wav: str):
+        """Build text->wav using the host app's TTS services.
 
         The clone reference is auto-derived from the INPUT (original voice),
         never the TTS panel's speaker wav — that panel default is what used
         to produce the "worse voice" dubs. Empty ref falls back to the
         engine's built-in voice.
         """
-        from app import DEFAULT_PIPER_VOICE_LABEL
         from app import ENGINE_POCKET
         from app import SynthesisRequest
-        from app import get_piper_voice_metadata
-        from app import pocket_default_voice
-        from app import select_engine
-        app = self.app
-        language = job.target_lang
-        engine = job.engine
-        label = ""
-        code = ""
-        try:
-            label = app.piper_voice_label.get().strip()
-            metadata = app.piper_voice_options.get(label, get_piper_voice_metadata(label))
-            code = metadata["code"]
-        except Exception:
-            label, code = DEFAULT_PIPER_VOICE_LABEL, "hu_HU-anna-medium"
-        try:
-            resolved = select_engine(engine, language, bool(ref_wav), app.piper_voice_options)
-        except Exception:
-            resolved = engine
-        try:
-            speaker_name = (
-                app.pocket_voice.get().strip() or pocket_default_voice(language)
-                if resolved == ENGINE_POCKET
-                else app.speaker_name.get().strip() or "Ana Florence"
-            )
-        except Exception:
-            speaker_name = "Ana Florence"
-        try:
-            speed = round(float(app.speed.get()), 1)
-        except Exception:
-            speed = 1.0
-        counter = {"n": 0}
+        engine = voice.engine_with_clone if ref_wav else voice.engine_without_clone
 
         def synth(text: str, out_hint: Path) -> Path:
-            out = out_hint.parent / f"tts_{counter['n']:03d}.wav"
-            counter["n"] += 1
             request = SynthesisRequest(
-                text=text, language=language, output_file=out,
-                engine=engine, piper_voice_label=label, piper_voice_code=code,
-                speaker_name=speaker_name, speaker_wav=ref_wav, speed=speed,
+                text=text, language=job.target_lang, output_file=out_hint.with_name(f"tts_{out_hint.name}"),
+                engine=engine, piper_voice_label=voice.piper_label, piper_voice_code=voice.piper_code,
+                speaker_name=voice.pocket_voice if engine == ENGINE_POCKET else voice.speaker_name,
+                speaker_wav=ref_wav, speed=voice.speed,
             )
-            return Path(app.service.synthesize(request))
+            return Path(self.app.service.synthesize(request))
 
         return synth
 
     def _ensure_separator(self) -> bool:
         """Make sure vocal separation will work; auto-install the isolated
         env on first use (logged, no sudo). Returns True when usable."""
-        try:
-            from audio_separator.separator import Separator  # noqa: F401
+        if has_separator():
             return True
-        except Exception:
-            pass
+        from .stages import install_separator
+        self._log("Music separation is not set up yet — installing it once (~1GB, no sudo)…")
         try:
-            from .stages import _separator_cli
-            if _separator_cli() is not None:
-                return True
-        except Exception:
-            pass
-        script = Path(__file__).resolve().parents[1] / "scripts" / "setup_separator_env.sh"
-        self._log_threadsafe(f"Separator missing — auto-installing isolated env ({script.name}, ~1GB, no sudo)…")
-        try:
-            proc = subprocess.Popen(
-                ["bash", str(script)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, bufsize=1,
-            )
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                clean = line.rstrip()
-                if clean:
-                    self._log_threadsafe("sep-install: " + clean[-300:])
-                    if self.stop_event.is_set():
-                        try:
-                            proc.terminate()
-                        except Exception:
-                            pass
-                        return False
-            proc.wait(timeout=3600)
-            if proc.returncode == 0:
-                self._log_threadsafe("Separator isolated env ready.")
-                return True
-            self._log_threadsafe(f"ERROR: separator setup failed (code {proc.returncode}). "
-                                 f"Run {script} manually, or uncheck music separation.")
+            install_separator(lambda line: self._log("sep-install: " + line[-300:]))
+        except InterruptedError:
+            raise
+        except (OSError, RuntimeError) as exc:
+            self._log(f"ERROR: {exc}")
+            self._log("You can try again, or untick \"Keep original music\" to dub without separation.")
             return False
-        except Exception as exc:
-            self._log_threadsafe(f"ERROR installing separator (no sudo was used): {exc}")
-            return False
+        self._log("Music separation is ready.")
+        return True
 
     def _clone_ref(self, work_dir: Path, job: DubJob) -> str:
         """Derive the XTTS clone reference from the INPUT (original voice):
         30 s of separated vocals, else the 21 s spoken intro. "" on failure
         (engine falls back to a built-in voice)."""
+        from . import stages
         try:
-            from . import stages
             wav = stages.extract_audio(job.input, work_dir / "ref_extracted.wav")
             if job.separation_enabled:
                 try:
                     vocal, _bg = stages.separate_background(wav, work_dir / "ref_sep", True)
-                    ref = work_dir / "ref_vocal_cut.wav"
-                    stages.clip_wav(vocal, 0.0, 30.0, ref)
-                    self._log_threadsafe("Clone reference: separated vocals (original voice).")
+                    ref = stages.clip_wav(vocal, 0.0, 30.0, work_dir / "ref_vocal_cut.wav")
+                    self._log("Clone reference: separated vocals (original voice).")
                     return str(ref)
-                except Exception as exc:
-                    self._log_threadsafe(f"NOTE: vocal-stem reference failed ({exc}); using intro speech.")
-            ref = work_dir / "ref_intro.wav"
-            stages.clip_wav(wav, 1.0, 21.0, ref)
-            self._log_threadsafe("Clone reference: intro speech (original voice).")
+                except InterruptedError:
+                    raise
+                except (OSError, RuntimeError) as exc:
+                    self._log(f"NOTE: vocal-stem reference failed ({exc}); using intro speech.")
+            ref = stages.clip_wav(wav, 1.0, 21.0, work_dir / "ref_intro.wav")
+            self._log("Clone reference: intro speech (original voice).")
             return str(ref)
-        except Exception as exc:
-            self._log_threadsafe(f"NOTE: no clone reference ({exc}); using built-in voice.")
+        except InterruptedError:
+            raise
+        except (OSError, RuntimeError) as exc:
+            self._log(f"NOTE: no clone reference ({exc}); using built-in voice.")
             return ""
 
-    def _run_job(self, job: DubJob) -> None:
+    def _run_job(self, job: DubJob, voice: VoiceChoice) -> None:
         import tempfile
+
+        from app import ENGINE_XTTS
 
         from .pipeline import DubPipeline
         try:
-            if job.separation_enabled and not self._ensure_separator():
-                self._log("Stopped: separation unavailable and auto-install failed.")
-                return
-            with tempfile.TemporaryDirectory(prefix="dub-") as tmp:
-                tmp_path = Path(tmp)
-                ref_wav = self._clone_ref(tmp_path, job)
-                synth = self._app_synthesizer(tmp_path, job, ref_wav)
-                pipe = DubPipeline(job, log=self._log_threadsafe, stopper=self.stop_event)
-                out = pipe.run(tmp_path, synthesize=synth, full=True,
-                               progress=self._progress_threadsafe)
-            self._log(f"Done: {out} (also wrote dub.srt next to it)")
-            try:
-                self.window.after(0, lambda p=str(out): self._on_job_success(p))
-            except Exception:
-                pass
+            with proc.stoppable(self.stop_event):
+                if job.separation_enabled and not self._ensure_separator():
+                    return
+                with tempfile.TemporaryDirectory(prefix="dub-") as tmp:
+                    tmp_path = Path(tmp)
+                    ref_wav = self._clone_ref(tmp_path, job) if voice.engine_with_clone == ENGINE_XTTS else ""
+                    synth = self._app_synthesizer(job, voice, ref_wav)
+                    pipe = DubPipeline(job, log=self._log, stopper=self.stop_event)
+                    out = pipe.run(tmp_path, synthesize=synth, full=True,
+                                   progress=lambda pct, label: self._progress_queue.put((pct, label)))
+            self._post(lambda: self._on_job_success(str(out)))
         except InterruptedError:
-            self._log("Stopped.")
-        except Exception as exc:
+            self._log("Stopped. You can start again whenever you like.")
+        except Exception as exc:  # any stage or engine can fail; the reason belongs in the user's log
             self._log(f"ERROR: {exc}")
         finally:
-            try:
-                self.window.after(0, self._on_job_done)
-            except Exception:
-                pass
-
-    def _log_threadsafe(self, msg: str) -> None:
-        try:
-            self.window.after(0, lambda m=msg: self._log(m))
-        except Exception:
-            try:
-                self._log(msg)
-            except Exception:
-                pass
-
-    def _progress_threadsafe(self, pct: int, label: str) -> None:
-        try:
-            self._progress_queue.put((max(0, min(100, int(pct))), str(label)))
-        except Exception:
-            pass
+            self._post(self._on_job_done)
 
     def _on_job_success(self, path: str) -> None:
         self.last_output = path
-        self._update_run_buttons()
-        self._log(f"Output ready: {path}")
+        self._log(f"Done. Your dub is ready: {path}")
 
     def _open_file(self) -> None:
         if not self.last_output:
@@ -975,64 +807,51 @@ class DubbingWizard:
             return
         try:
             open_path(self.last_output)
-        except Exception as exc:
+        except OSError as exc:
             self._log(f"ERROR opening file: {exc}")
 
     def _open_folder(self) -> None:
         target = str(Path(self.last_output).parent) if self.last_output else str(self.output_folder.get())
         try:
             open_path(target)
-        except Exception as exc:
+        except OSError as exc:
             self._log(f"ERROR opening folder: {exc}")
 
+    def _save_settings(self) -> None:
+        from app import save_app_settings
+        self.app.settings.setdefault("dubbing", {}).update({
+            "source_lang": dub_language_code(self.source_lang.get()),
+            "target_lang": dub_language_code(self.target_lang.get()),
+            "engine": self.engine.get(),
+            "separation_enabled": bool(self.separation.get()),
+            "burn_in": bool(self.burn_in.get()),
+            "keep_bg_ratio": round(float(self.bg_speech.get()) / 100.0, 2),
+            "bg_gap_ratio": round(float(self.bg_gap.get()) / 100.0, 2),
+            "bg_duck": bool(self.bg_duck.get()),
+            "whisper_model": self.whisper_model.get().strip(),
+            "audio_output_format": self.audio_format.get().strip(),
+            "video_output_format": self.video_format.get().strip(),
+            "subtitle_track": self.subtitle_track.get().strip(),
+            "subtitle_font_size": self.subtitle_font_size.get().strip(),
+            "subtitle_font_color": self.subtitle_font_color.get().strip(),
+            "subtitle_outline": self.subtitle_outline.get().strip(),
+            "output_folder": str(self.output_folder.get()),
+        })
+        try:
+            save_app_settings(self.app.settings)
+        except OSError as exc:
+            self.app.enqueue_log(f"Dubbing Studio settings could not be saved: {exc}")
+
     def _on_close(self) -> None:
+        self._save_settings()
         # A running job/install keeps going in the background: hide the window
         # instead of destroying it so reopening picks up live progress.
-        if self._job_running() or self._installer_running():
+        if self._job_active or self._install_active:
             self._log("Window hidden — job keeps running in the background. Reopen Dubbing Studio to follow progress.")
-            try:
-                self.window.title("Dubbing Studio — working… (close hides, job keeps running)")
-            except Exception:
-                pass
-            try:
-                self.window.withdraw()
-            except Exception:
-                pass
+            self._update_title()
+            self.window.withdraw()
             return
-        try:
-            if self.app is not None and isinstance(getattr(self.app, "settings", None), dict):
-                current = self.app.settings.setdefault("dubbing", {})
-                current.update({
-                    "source_lang": dub_language_code(self.source_lang.get()),
-                    "target_lang": dub_language_code(self.target_lang.get()),
-                    "engine": self.engine.get(),
-                    "separation_enabled": bool(self.separation.get()),
-                    "burn_in": bool(self.burn_in.get()),
-                    "keep_bg_ratio": round(float(self.bg_speech.get()) / 100.0, 2),
-                    "bg_gap_ratio": round(float(self.bg_gap.get()) / 100.0, 2),
-                    "bg_duck": bool(self.bg_duck.get()),
-                    "whisper_model": self.whisper_model.get().strip(),
-                    "audio_output_format": self.audio_format.get().strip(),
-                    "video_output_format": self.video_format.get().strip(),
-                    "subtitle_track": self.subtitle_track.get().strip(),
-                    "subtitle_font_size": self.subtitle_font_size.get().strip(),
-                    "subtitle_font_color": self.subtitle_font_color.get().strip(),
-                    "subtitle_outline": self.subtitle_outline.get().strip(),
-                    "output_folder": str(self.output_folder.get()),
-                })
-                try:
-                    from app import save_app_settings
-                    save_app_settings(self.app.settings)
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        try:
-            self.window.destroy()
-        except Exception:
-            pass
-        try:
-            if getattr(self, "app", None) is not None and getattr(self.app, "dub_wizard", None) is self:
-                self.app.dub_wizard = None
-        except Exception:
-            pass
+        if self._poll_id is not None:
+            self.window.after_cancel(self._poll_id)
+        self.window.destroy()
+        self.app.dub_wizard = None

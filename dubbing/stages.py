@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import os
-import subprocess
-import tempfile
+import sys
+import wave
 from pathlib import Path
+from typing import Callable
 
 from . import ffmpeg_path
+from . import proc
 from .config import Segment
 
 ATEMPO_MIN, ATEMPO_MAX = 0.5, 2.0
@@ -14,6 +16,7 @@ OVERFLOW_RATIO = 2.5
 FIT_MAX_SQUEEZE = 1.5  # never speed speech more than 1.5x; spill over instead
 SEPARATOR_MODEL = "Kim_Vocal_2.onnx"
 SEPARATOR_VENV_DIR = "tts-oss-sep"  # under the platform cache dir (~/.cache/...)
+SEPARATOR_PACKAGE = "audio-separator==0.48.0"
 
 NLLB_MODEL_ENV = "DUB_NLLB_MODEL"
 NLLB_DEFAULT_MODEL = "facebook/nllb-200-1.3B"
@@ -71,20 +74,21 @@ def nllb_model_id() -> str:
     return os.environ.get(NLLB_MODEL_ENV, NLLB_DEFAULT_MODEL)
 
 
-def _ffmpeg(*args: str, timeout: int = 600) -> None:
-    cmd = [ffmpeg_path(), "-hide_banner", *args]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg failed: {(proc.stderr or proc.stdout)[-2000:]}")
+def _ffmpeg(*args: str, timeout: int = 3600) -> None:
+    result = proc.run([ffmpeg_path(), "-hide_banner", *args], timeout=timeout)
+    if result.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed: {result.stdout[-2000:]}")
+
+
+def wav_duration(wav: Path) -> float:
+    with wave.open(str(wav), "rb") as wf:
+        return wf.getnframes() / float(wf.getframerate() or 44100)
 
 
 def clip_wav(src: Path, start: float, length: float, out: Path) -> Path:
     """Cut [start, start+length) from audio into out. Shared by CLI + wizard
     (XTTS clone-reference extraction)."""
-    import subprocess as _sp
-    _sp.run([ffmpeg_path(), "-hide_banner", "-y", "-i", str(src),
-             "-ss", f"{start:.1f}", "-t", f"{length:.1f}", str(out)],
-            check=True, capture_output=True)
+    _ffmpeg("-y", "-i", str(src), "-ss", f"{start:.1f}", "-t", f"{length:.1f}", str(out))
     return out
 
 
@@ -96,34 +100,48 @@ def extract_audio(src: Path, tmp: Path, sr: int = 44100, channels: int = 1) -> P
 
 def ensure_mono(wav: Path, tmp_dir: Path) -> Path:
     """Downmix to mono (Whisper input). No-op when already mono."""
-    import wave as _wave
     try:
-        with _wave.open(str(wav), "rb") as wf:
+        with wave.open(str(wav), "rb") as wf:
             if wf.getnchannels() == 1:
                 return wav
-    except Exception:
+    except (wave.Error, EOFError):  # e.g. a float wav: Whisper and XTTS read it as it is
         return wav
     out = tmp_dir / f"{wav.stem}_mono.wav"
     _ffmpeg("-y", "-i", str(wav), "-ac", "1", str(out))
     return out
 
 
+def _separator_venv() -> Path:
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return cache / SEPARATOR_VENV_DIR / ".venv"
+
+
+def _venv_script(venv: Path, name: str) -> Path:
+    return venv / "Scripts" / f"{name}.exe" if os.name == "nt" else venv / "bin" / name
+
+
 def _separator_cli() -> Path | None:
-    """Isolated audio-separator console script (numpy>=2 lives outside the repo venv).
+    """Isolated audio-separator (numpy>=2 lives outside the repo venv).
 
-    Set DUB_SEPARATOR_PYTHON to override the interpreter explicitly.
+    Set DUB_SEPARATOR_PYTHON to use another environment: either its Python
+    interpreter or its audio-separator script.
     """
-    import os as _os
-
-    override = _os.environ.get("DUB_SEPARATOR_PYTHON", "").strip()
-    if override:
-        p = Path(override)
-        if p.is_file():
-            return p
-        return None
-    cache = Path(_os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache")))
-    cli = cache / SEPARATOR_VENV_DIR / ".venv" / "bin" / "audio-separator"
+    override = os.environ.get("DUB_SEPARATOR_PYTHON", "").strip()
+    cli = Path(override) if override else _venv_script(_separator_venv(), "audio-separator")
     return cli if cli.is_file() else None
+
+
+def install_separator(log: Callable[[str], None]) -> None:
+    """Build the isolated separator environment (~1GB, no sudo, no shell needed)."""
+    venv = _separator_venv()
+    python = _venv_script(venv, "python")
+    steps = [[str(python), "-m", "pip", "install", "--no-input", "--progress-bar", "off", SEPARATOR_PACKAGE]]
+    if not python.is_file():
+        steps.insert(0, [sys.executable, "-m", "venv", str(venv)])
+    for step in steps:
+        result = proc.run(step, timeout=3600, on_line=log)
+        if result.returncode != 0:
+            raise RuntimeError(f"Setting up music separation did not finish: {result.stdout[-1000:].strip()}")
 
 
 def separate_background(wav: Path, tmp_dir: Path, enabled: bool) -> tuple[Path, Path | None]:
@@ -160,17 +178,14 @@ def separate_background(wav: Path, tmp_dir: Path, enabled: bool) -> tuple[Path, 
 
 def _separate_via_cli(cli: Path, wav: Path, tmp_dir: Path) -> tuple[Path, Path | None]:
     """Run the isolated audio-separator CLI (first use downloads the model)."""
-    import subprocess as _sp
     before = {p.name for p in tmp_dir.glob("*.wav")}
-    cmd = [str(cli), str(wav), "--model_filename", SEPARATOR_MODEL,
-           "--output_dir", str(tmp_dir), "--output_format", "wav"]
-    try:
-        proc = _sp.run(cmd, capture_output=True, text=True, timeout=3600)
-    except Exception as exc:
-        raise RuntimeError(f"Separator subprocess failed to start: {exc}") from exc
-    if proc.returncode != 0:
-        tail = ((proc.stderr or "") + (proc.stdout or ""))[-2000:]
-        raise RuntimeError(f"Separator subprocess failed: {tail}")
+    launcher = [str(cli)]
+    if cli.name.lower().startswith("python"):
+        launcher += ["-c", "from audio_separator.utils.cli import main; main()"]
+    result = proc.run([*launcher, str(wav), "--model_filename", SEPARATOR_MODEL,
+                       "--output_dir", str(tmp_dir), "--output_format", "wav"], timeout=6 * 3600)
+    if result.returncode != 0:
+        raise RuntimeError(f"Separator subprocess failed: {result.stdout[-2000:]}")
     after = sorted(p.name for p in tmp_dir.glob("*.wav") if p.name not in before)
     vocal, bg = _pick_vocal_bg(tmp_dir, after, wav)
     return ensure_mono(vocal, tmp_dir), bg
@@ -277,16 +292,9 @@ def transcribe(vocal: Path, model_size: str = "small", language: str | None = No
         if whisper_language:
             fallback["language"] = whisper_language
         segments, _ = model.transcribe(str(vocal), **fallback)
-    try:
-        segments, _ = model.transcribe(str(vocal), **kwargs)
-    except TypeError:
-        # Older faster-whisper without vad_filter/silence/temperature kwargs.
-        fallback = dict(word_timestamps=True)
-        if whisper_language:
-            fallback["language"] = whisper_language
-        segments, _ = model.transcribe(str(vocal), **fallback)
     cleaned: list[Segment] = []
-    for s in segments:
+    for s in segments:  # lazy: each step transcribes the next stretch of audio
+        proc.check_stop()
         text = defuse_repetition((s.text or "").strip())
         if text:
             cleaned.append(Segment(start=float(s.start), end=float(s.end), text=text))
@@ -316,6 +324,7 @@ def translate_segments(segs: list[Segment], src: str = "eng_Latn", tgt: str = "h
         raise RuntimeError(f"Unknown NLLB target language '{tgt}': {exc}") from exc
     out = []
     for seg in segs:
+        proc.check_stop()
         text = (seg.text or "").strip()
         if not text:
             seg.translated = ""
@@ -395,10 +404,7 @@ def fit_to_slot(dub_wav: Path, slot_dur: float, work_dir: Path | None = None) ->
     the squeeze is capped and the tail spills past the slot (no cut, no
     chipmunk). overflow flags r > OVERFLOW_RATIO for the quality report.
     """
-    import wave
-    with wave.open(str(dub_wav), "rb") as wf:
-        frames, rate = wf.getnframes(), wf.getframerate()
-    dur = frames / float(rate or 44100)
+    dur = wav_duration(dub_wav)
     if slot_dur <= 0:
         return dub_wav, True
     r = dur / slot_dur
@@ -415,60 +421,43 @@ def fit_to_slot(dub_wav: Path, slot_dur: float, work_dir: Path | None = None) ->
 
 DUCK_ATTACK_S = 0.25  # music fades down just before each lyric
 DUCK_RELEASE_S = 0.9  # ... and swells back after
+MIX_RATE = 44100
+_BLOCK_FRAMES = 10 * MIX_RATE  # audio is mixed in blocks, so memory stays flat for long films
+# Mono goes to both sides and stereo keeps its sides, both at unity gain
+# (bare `-ac 2`/aformat lowers mono by 3dB). `pan` ignores absent channels.
+_STEREO = "pan=stereo|c0=FL+FC|c1=FR+FC"
 
 
 def duck_envelope(total_dur: float, rate: int, spans: list[tuple[float, float]],
                   speech_level: float, gap_level: float,
                   attack: float = DUCK_ATTACK_S,
-                  release: float = DUCK_RELEASE_S) -> list[float]:
-    """Sample-exact ducking envelope: gap_level everywhere, cosine ramps down
-    to speech_level around each lyric span. Overlapping spans merge (min)."""
-    import math
+                  release: float = DUCK_RELEASE_S, first_frame: int = 0):
+    """Music gain per sample: gap_level everywhere, cosine ramps to speech_level
+    around each lyric span. Overlapping spans merge. Returns a numpy array for
+    ``total_dur`` seconds starting at ``first_frame``."""
+    import numpy as np
     n = max(1, int(total_dur * rate))
-    env = [gap_level] * n
+    ducked = np.zeros(n)  # 0 = gap, 1 = under speech
     for start, end in spans:
-        a = max(0.0, start - attack)
-        b = max(0.0, min(total_dur, end + release))
-        ia, ib = int(a * rate), max(int(a * rate) + 1, int(b * rate))
-        is_, ie = max(0, int(start * rate)), min(n, int(end * rate))
-        # ramp down [ia, is_), hold speech_level [is_, ie), ramp up [ie, ib)
-        for i in range(ia, min(is_, n)):
-            t = (i - ia) / max(1, is_ - ia)
-            env[i] = min(env[i], gap_level + (speech_level - gap_level) * (0.5 - 0.5 * math.cos(math.pi * t)))
-        for i in range(is_, min(ie, n)):
-            env[i] = min(env[i], speech_level)
-        for i in range(ie, min(ib, n)):
-            t = (i - ie) / max(1, ib - ie)
-            env[i] = min(env[i], speech_level + (gap_level - speech_level) * (0.5 - 0.5 * math.cos(math.pi * t)))
-    return env
+        ramp = [int(max(0.0, start - attack) * rate), int(start * rate), int(end * rate), int((end + release) * rate)]
+        a, b = max(0, ramp[0] - first_frame), min(n, ramp[3] - first_frame)
+        if a < b:
+            np.maximum(ducked[a:b], np.interp(np.arange(a, b) + first_frame, ramp, [0, 1, 1, 0]), out=ducked[a:b])
+    return gap_level + (speech_level - gap_level) * (0.5 - 0.5 * np.cos(np.pi * ducked))
 
 
-def _read_stereo44k(wav: Path, tmp_dir: Path) -> tuple[list[float], list[float], int]:
-    """Load wav as (left, right) float lists at 44100 Hz stereo."""
-    import struct
-    import wave as _wave
-    rate, width, ch, raw = 44100, 2, 2, b""
+def _as_pcm16(wav: Path, tmp_dir: Path, rate: int, channels: int) -> Path:
+    """Return ``wav``, converted by ffmpeg only when its format differs."""
     try:
-        with _wave.open(str(wav), "rb") as wf:
-            rate, width, ch = wf.getframerate(), wf.getsampwidth(), wf.getnchannels()
-            raw = wf.readframes(wf.getnframes())
-    except Exception as exc:
-        raise RuntimeError(f"Cannot read {wav}: {exc}") from exc
-    if rate != 44100 or width != 2 or ch != 2:
-        conv = tmp_dir / f"{wav.stem}_44k.wav"
-        # Explicit pan (unity gain): bare `-ac 2` applies -3dB per channel.
-        _ffmpeg("-y", "-i", str(wav), "-filter:a",
-                "aresample=44100,pan=stereo|c0=c0|c1=c0", "-c:a", "pcm_s16le", str(conv))
-        with _wave.open(str(conv), "rb") as wf:
-            raw = wf.readframes(wf.getnframes())
-        width, ch, rate = 2, 2, 44100
-    n = len(raw) // (width * ch)
-    vals = struct.unpack(f"<{n * ch}h", raw[:n * ch * width])
-    full = 32768.0
-    if ch == 2:
-        return [v / full for v in vals[0::2]], [v / full for v in vals[1::2]], rate
-    mono = [v / full for v in vals]
-    return list(mono), list(mono), rate
+        with wave.open(str(wav), "rb") as wf:
+            if (wf.getframerate(), wf.getnchannels(), wf.getsampwidth()) == (rate, channels, 2):
+                return wav
+    except wave.Error:  # e.g. a float wav: ffmpeg can read it
+        pass
+    out = tmp_dir / f"{wav.stem}_{rate}_{channels}.wav"
+    layout = ["-filter:a", _STEREO] if channels == 2 else ["-ac", "1"]
+    _ffmpeg("-y", "-i", str(wav), *layout, "-ar", str(rate), "-c:a", "pcm_s16le", str(out))
+    return out
 
 
 def mix_with_bg(dub: Path, bg: Path | None, keep_bg_ratio: float, out: Path,
@@ -477,9 +466,9 @@ def mix_with_bg(dub: Path, bg: Path | None, keep_bg_ratio: float, out: Path,
     """Mix dub timeline over the bg stem.
 
     Adaptive (ducking) when spans AND gap_level are given: the bed plays at
-    gap_level in instrumental gaps and dips to keep_bg_ratio under lyrics
-    (sample-exact cosine envelope). Otherwise the legacy static mix at
-    keep_bg_ratio. keep_bg_ratio is the under-speech level either way.
+    gap_level in instrumental gaps and moves to keep_bg_ratio under lyrics
+    (sample-exact cosine envelope). Otherwise a static mix at keep_bg_ratio.
+    keep_bg_ratio is the under-speech level either way.
     """
     out.parent.mkdir(parents=True, exist_ok=True)
     if bg is None:
@@ -488,12 +477,10 @@ def mix_with_bg(dub: Path, bg: Path | None, keep_bg_ratio: float, out: Path,
     if spans is not None and gap_level is not None:
         return _mix_ducked(dub, bg, spans, keep_bg_ratio, gap_level, out)
     bg_vol = max(0.0, min(1.0, keep_bg_ratio))
-    # Normalize both inputs (explicit unity-gain pan: bare aformat/-ac would
-    # apply -3dB on mono->stereo) before amix, which needs identical layout.
     _ffmpeg("-y", "-i", str(dub), "-i", str(bg),
             "-filter_complex",
-            "[0:a]aresample=44100,pan=stereo|c0=c0|c1=c0[du];"
-            f"[1:a]volume={bg_vol},aresample=44100,pan=stereo|c0=c0|c1=c0[bg];"
+            f"[0:a]aresample={MIX_RATE},{_STEREO}[du];"
+            f"[1:a]volume={bg_vol},aresample={MIX_RATE},{_STEREO}[bg];"
             "[du][bg]amix=inputs=2:duration=longest:normalize=0",
             "-c:a", "pcm_s16le", str(out))
     return out
@@ -501,74 +488,72 @@ def mix_with_bg(dub: Path, bg: Path | None, keep_bg_ratio: float, out: Path,
 
 def _mix_ducked(dub: Path, bg: Path, spans: list[tuple[float, float]],
                 speech_level: float, gap_level: float, out: Path) -> Path:
-    import struct
-    import wave as _wave
-    tmp = out.parent
-    dl, dr, _ = _read_stereo44k(dub, tmp)
-    bl, br, rate = _read_stereo44k(bg, tmp)
-    n = max(len(dl), len(bl))
-    total = n / float(rate)
+    import numpy as np
     speech = max(0.0, min(1.0, speech_level))
     gap = max(0.0, min(1.0, gap_level))
-    env = duck_envelope(total, rate, spans, speech, gap)
 
-    def ext(ch: list[float]) -> list[float]:
-        return (ch + [0.0] * (n - len(ch)))[:n]
+    def block(wf: wave.Wave_read):
+        samples = np.frombuffer(wf.readframes(_BLOCK_FRAMES), dtype="<i2").reshape(-1, 2)
+        return np.pad(samples.astype(np.float32), ((0, _BLOCK_FRAMES - len(samples)), (0, 0)))
 
-    dl, dr, bl, br = ext(dl), ext(dr), ext(bl), ext(br)
-    mixed_l = [max(-1.0, min(1.0, d + b * e)) for d, b, e in zip(dl, bl, env)]
-    mixed_r = [max(-1.0, min(1.0, d + b * e)) for d, b, e in zip(dr, br, env)]
-    with _wave.open(str(out), "wb") as wf:
-        wf.setnchannels(2)
-        wf.setsampwidth(2)
-        wf.setframerate(rate)
-        wf.writeframes(struct.pack(f"<{n * 2}h",
-                                   *[int(max(-1.0, min(1.0, v)) * 32767)
-                                     for pair in zip(mixed_l, mixed_r) for v in pair]))
+    with wave.open(str(_as_pcm16(dub, out.parent, MIX_RATE, 2)), "rb") as voice, \
+            wave.open(str(_as_pcm16(bg, out.parent, MIX_RATE, 2)), "rb") as music, \
+            wave.open(str(out), "wb") as mixed:
+        mixed.setnchannels(2)
+        mixed.setsampwidth(2)
+        mixed.setframerate(MIX_RATE)
+        total = max(voice.getnframes(), music.getnframes())
+        for first in range(0, total, _BLOCK_FRAMES):
+            proc.check_stop()
+            gain = duck_envelope(_BLOCK_FRAMES / MIX_RATE, MIX_RATE, spans, speech, gap, first_frame=first)
+            samples = block(voice) + block(music) * gain[:, None]
+            mixed.writeframes(np.clip(samples[:total - first], -32768, 32767).astype("<i2").tobytes())
     return out
 
 
 def concat_timeline(placed: list[tuple[Path, float]], total_dur: float, out: Path) -> Path:
-    """Mix per-segment wavs at start offsets into one timeline wav."""
-    import subprocess as _sp
+    """Place per-segment wavs at their start offsets in one mono timeline wav.
+
+    The timeline lasts at least ``total_dur`` and grows when speech runs
+    longer, so the last line is never cut. Segments are added one at a time to
+    a file-backed buffer: any number of them fits in memory and in the
+    operating system's open-file limit.
+    """
+    import numpy as np
     out.parent.mkdir(parents=True, exist_ok=True)
     if not placed:
         raise ValueError("No segments to mix.")
-    if len(placed) == 1 and placed[0][1] <= 0.01:
-        _ffmpeg("-y", "-i", str(placed[0][0]), "-c:a", "pcm_s16le", str(out))
+    with wave.open(str(placed[0][0]), "rb") as wf:
+        rate = wf.getframerate()
+    clips = [(_as_pcm16(wav, out.parent, rate, 1), max(0, round(start * rate))) for wav, start in placed]
+    total = max(round(total_dur * rate), *(first + round(wav_duration(wav) * rate) for wav, first in clips))
+    with wave.open(str(out), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        for first in range(0, total, _BLOCK_FRAMES):
+            wf.writeframes(bytes(2 * min(_BLOCK_FRAMES, total - first)))
+    if not total:
         return out
-    cmd: list[str] = [ffmpeg_path(), "-hide_banner", "-y"]
-    filter_inputs: list[str] = []
-    for idx, (wav, start) in enumerate(placed):
-        cmd += ["-i", str(wav)]
-        ms = max(0, int(round(start * 1000)))
-        filter_inputs.append(f"[{idx}:a]adelay={ms}|{ms}[a{idx}]")
-    mixed = "".join(f"[a{idx}]" for idx in range(len(placed)))
-    filt = ";".join(filter_inputs) + (
-        f";{mixed}amix=inputs={len(placed)}:duration=longest:normalize=0,"
-        f"apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f}[out]"
-    )
-    cmd += ["-filter_complex", filt, "-map", "[out]", "-c:a", "pcm_s16le", str(out)]
-    proc = _sp.run(cmd, capture_output=True, text=True, timeout=900)
-    if proc.returncode != 0:
-        raise RuntimeError(f"Timeline mix failed: {(proc.stderr or proc.stdout)[-2000:]}")
+    timeline = np.memmap(out, dtype="<i2", mode="r+", offset=44, shape=(total,))  # 44 = PCM wav header
+    for wav, first in clips:
+        proc.check_stop()
+        with wave.open(str(wav), "rb") as wf:
+            clip = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2")
+        window = timeline[first:first + len(clip)]
+        window[:] = np.clip(window.astype(np.int32) + clip, -32768, 32767)
+    timeline.flush()
     return out
 
 
 def export_audio(wav: Path, out: Path, bitrate: str = "192k") -> Path:
     """Export timeline wav to mp3/wav/ogg."""
-    out.parent.mkdir(parents=True, exist_ok=True)
-    ext = out.suffix.lower()
-    if ext == ".wav":
-        _ffmpeg("-y", "-i", str(wav), "-c:a", "pcm_s16le", str(out))
-    elif ext == ".mp3":
-        _ffmpeg("-y", "-i", str(wav), "-codec:a", "libmp3lame", "-b:a", bitrate, str(out))
-    elif ext == ".ogg":
-        _ffmpeg("-y", "-i", str(wav), "-codec:a", "libvorbis", "-q:a", "5", str(out))
-    else:
-        raise ValueError(f"Unsupported audio output '{ext}'.")
+    codecs = {".wav": ["-c:a", "pcm_s16le"],
+              ".mp3": ["-c:a", "libmp3lame", "-b:a", bitrate],
+              ".ogg": ["-c:a", "libvorbis", "-q:a", "5"]}
+    codec = codecs.get(out.suffix.lower())
+    if codec is None:
+        raise ValueError(f"Unsupported audio output '{out.suffix}'.")
+    with proc.finished_file(out) as partial:
+        _ffmpeg("-y", "-i", str(wav), *codec, str(partial))
     return out
-
-
-def make_tmp(prefix: str = "dub-") -> tempfile.TemporaryDirectory:
-    return tempfile.TemporaryDirectory(prefix=prefix)

@@ -11,6 +11,7 @@ if /I not "%TORCH_CHANNEL%"=="cpu" if /I not "%TORCH_CHANNEL%"=="cu121" (
     exit /b 1
 )
 
+rem setup.ps1 repeats this search and uses the interpreter it finds.
 call :resolve_python
 if errorlevel 1 (
     echo Python 3.11 was not found. Attempting to install it with winget...

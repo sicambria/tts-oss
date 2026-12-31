@@ -1,7 +1,6 @@
 """Stages unit tests — fast, hermetic (ffmpeg touched only via mocks or tiny wavs)."""
 from __future__ import annotations
 
-import subprocess
 import sys
 import wave
 from pathlib import Path
@@ -65,18 +64,11 @@ def test_concat_single_fast_path_mocked(tmp_path, monkeypatch):
     assert out == tmp_path / "out.wav"
 
 
-def test_concat_multi_mocked(tmp_path, monkeypatch):
-    import subprocess as _subprocess
-
+def test_concat_multi(tmp_path):
     from dubbing import stages as stages_mod
     wav = _tiny_wav(tmp_path / "one.wav", seconds=0.5)
-    calls: list = []
-    def fake_run(cmd, **kwargs):
-        calls.append(cmd)
-        return _subprocess.CompletedProcess(cmd, 0, "", "")
-    monkeypatch.setattr(_subprocess, "run", fake_run)
     out = stages_mod.concat_timeline([(wav, 0.0), (wav, 0.5)], 1.0, tmp_path / "out.wav")
-    assert out == tmp_path / "out.wav" and calls
+    assert out == tmp_path / "out.wav" and stages_mod.wav_duration(out) == 1.0
 
 
 def test_mix_with_bg_none_mocked(tmp_path, monkeypatch):
@@ -87,13 +79,11 @@ def test_mix_with_bg_none_mocked(tmp_path, monkeypatch):
     assert out == tmp_path / "mix.wav"
 
 
-def test_extract_failure_raises(tmp_path, monkeypatch):
-    from dubbing import stages as stages_mod
-    def fake_run(*a, **k):
-        return subprocess.CompletedProcess(a, 1, "", "boom")
-    monkeypatch.setattr(subprocess, "run", fake_run)
+def test_extract_failure_raises(tmp_path):
     import pytest
-    with pytest.raises(RuntimeError):
+
+    from dubbing import stages as stages_mod
+    with pytest.raises(RuntimeError, match="ffmpeg failed"):
         stages_mod.extract_audio(tmp_path / "in.mp3", tmp_path / "out.wav")
 
 

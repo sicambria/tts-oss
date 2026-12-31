@@ -51,9 +51,11 @@ def main(argv: list[str] | None = None) -> int:
     from dubbing import is_video_input
     from dubbing.config import DubJob
     from dubbing.pipeline import DubPipeline
+    from dubbing.voices import piper_voice_for_language
 
-    burn_in = bool(args.burn_in) and is_video_input(args.input)
-    job = DubJob(input=Path(args.input), source_lang=args.source_lang,
+    source = Path(args.input).expanduser()
+    burn_in = bool(args.burn_in) and is_video_input(str(source))
+    job = DubJob(input=source, source_lang=args.source_lang,
                  target_lang=args.target, engine=args.engine,
                  burn_in=burn_in, output_dir=Path(args.out),
                  allow_video=True, separation_enabled=args.separation,
@@ -78,13 +80,17 @@ def main(argv: list[str] | None = None) -> int:
             return Path(xtts.synthesize(req))
     else:
         from app import PiperService
+        from app import discover_local_piper_voices
         piper = PiperService(print)
-        voice = "hu_HU-anna-medium" if args.target == "hu" else "en_US-lessac-medium"
+        try:
+            label, voice = piper_voice_for_language(discover_local_piper_voices(), args.target)
+        except ValueError as exc:
+            ap.error(str(exc))
 
         def synth(text: str, hint: Path) -> Path:  # type: ignore[misc]
             out = hint.parent / f"{hint.stem}_tts.wav"
             req = SynthesisRequest(text=text, language=args.target, output_file=out,
-                                   engine="Piper", piper_voice_label=voice,
+                                   engine="Piper", piper_voice_label=label,
                                    piper_voice_code=voice, speaker_name="",
                                    speaker_wav="", speed=1.0)
             return Path(piper.synthesize(req))

@@ -58,10 +58,6 @@ def find_dictionary(lang: str = "hu_HU") -> tuple[Path, Path] | None:
         aff = directory / f"{lang}.aff"
         if dic.is_file() and aff.is_file():
             return dic, aff
-    try:
-        from . import spellcheck as _  # noqa: F401  # keep package importable in tests
-    except Exception:
-        pass
     return None
 
 
