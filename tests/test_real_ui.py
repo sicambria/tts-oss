@@ -318,3 +318,22 @@ def test_a_repaired_settings_file_is_mentioned_at_start(real_app, monkeypatch):
     app_module.load_app_settings()
     real_app.app._show_settings_notice()
     assert len(shown) == 1
+
+
+def test_leaving_during_a_voice_download_says_so(real_app, monkeypatch):
+    asked = []
+    monkeypatch.setattr(app_module, "ask_yes_no", lambda _parent, _title, question: bool(asked.append(question)))
+    real_app.app.voice_download_active = True
+    real_app.app._confirm_exit()
+    assert "A voice is still downloading." in asked[0]
+    assert real_app.root.winfo_exists()
+
+
+def test_reset_keeps_a_single_settings_window(real_app, monkeypatch):
+    monkeypatch.setattr(app_module, "ask_yes_no", lambda *_args: True)
+    real_app.app.open_settings()
+    real_app.app.settings_dialog._on_reset()
+    reopened = real_app.app.settings_dialog
+    assert reopened.window.winfo_exists()
+    real_app.app.open_settings()
+    assert real_app.app.settings_dialog is reopened

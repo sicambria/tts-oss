@@ -30,6 +30,7 @@ TEXT_PAIRS = [
 SHAPE_PAIRS = [
     ("accent", "surface_bg"), ("accent", "button_bg"), ("accent", "card_bg"), ("field_border", "surface_bg"),
     ("field_border", "card_bg"), ("disabled_fg", "surface_bg"), ("accent_fill", "surface_bg"),
+    ("accent", "groove"),
 ]
 
 

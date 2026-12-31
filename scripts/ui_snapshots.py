@@ -62,16 +62,25 @@ def snapshot_theme(theme: str, out: Path, size: str) -> None:
     # The voice catalogue would otherwise be fetched from the network.
     app_module.PiperVoiceWizard.load_catalog = lambda self: None
     for name, factory in windows.items():
-        window = factory(app).window
+        dialog = factory(app)
+        window = dialog.window
+        if name == "voices":  # what someone sees offline: the voices they already have
+            dialog._on_catalog_failed("no connection")
         window.lift()
         capture(window, out / f"{theme}-{name}.png")
-        notebook = next((w for w in window.winfo_children() if w.winfo_class() == "TNotebook"), None)
+        notebook = find_notebook(window)
         if notebook is not None:
             for index, tab in enumerate(notebook.tabs()[1:], start=1):
                 notebook.select(tab)
                 capture(window, out / f"{theme}-{name}-tab{index}.png")
         window.destroy()
     root.destroy()
+
+
+def find_notebook(widget):
+    if widget.winfo_class() == "TNotebook":
+        return widget
+    return next(filter(None, map(find_notebook, widget.winfo_children())), None)
 
 
 def main() -> int:

@@ -340,6 +340,13 @@ def icon_button(master, kind: str, **options) -> ttk.Button:
     return button
 
 
+def space_form_labels(form) -> None:
+    """Keep a clear gap between each label in a grid form and the field after it."""
+    for child in form.winfo_children():
+        if child.winfo_class() == "TLabel" and child.winfo_manager() == "grid":
+            child.grid_configure(padx=(0, 12))
+
+
 def add_tooltip(widget, text: str) -> None:
     """Describe a control on hover and on keyboard focus."""
     popup: Toplevel | None = None
@@ -512,6 +519,7 @@ THEMES: dict[str, dict[str, str]] = {
         "disabled_fg": "#6b7588",
         "text_bg": "#ffffff",
         "text_border": "#d7deea",
+        "groove": "#d7deea",
         "field_border": "#7b859a",
         "select_bg": "#c7dbff",
         "log_bg": "#eef2ff",
@@ -540,6 +548,7 @@ THEMES: dict[str, dict[str, str]] = {
         "disabled_fg": "#8b93a3",
         "text_bg": "#1d2027",
         "text_border": "#363b47",
+        "groove": "#363b47",
         "field_border": "#7a8394",
         "select_bg": "#2f4f86",
         "log_bg": "#121419",
@@ -568,6 +577,7 @@ THEMES: dict[str, dict[str, str]] = {
         "disabled_fg": "#4b5563",
         "text_bg": "#ffffff",
         "text_border": "#111827",
+        "groove": "#c9ced6",
         "field_border": "#000000",
         "select_bg": "#ffe600",
         "log_bg": "#ffffff",
@@ -807,10 +817,10 @@ def _configure_ttk_styles(style: ttk.Style, colors: dict[str, str]) -> None:
     )
 
     style.configure(
-        "TProgressbar", background=colors["accent"], troughcolor=colors["text_border"], thickness=8,
+        "TProgressbar", background=colors["accent"], troughcolor=colors["groove"], thickness=8,
         bordercolor=colors["text_border"], lightcolor=colors["accent"], darkcolor=colors["accent"],
     )
-    style.configure("TScale", background=surface, troughcolor=colors["text_border"], bordercolor=surface)
+    style.configure("TScale", background=surface, troughcolor=colors["groove"], bordercolor=surface)
     for orient in ("Vertical", "Horizontal"):
         style.configure(
             f"{orient}.TScrollbar", background=border, troughcolor=surface, bordercolor=surface, lightcolor=border,
@@ -3186,8 +3196,8 @@ class PiperVoiceWizard:
 
         columns = ("label", "code", "quality", "installed")
         self.tree = ttk.Treeview(frame, columns=columns, show="headings", height=18)
-        self.tree.heading("label", text="Voice")
-        self.tree.heading("code", text="Code")
+        self.tree.heading("label", text="Voice", anchor="w")
+        self.tree.heading("code", text="Code", anchor="w")
         self.tree.heading("quality", text="Quality")
         self.tree.heading("installed", text="Installed")
         self.tree.column("label", width=360)
@@ -3664,10 +3674,10 @@ class DocumentToAudioWizard:
 
         columns = ("filename", "format", "size", "status")
         self.tree = ttk.Treeview(docs_frame, columns=columns, show="headings", height=3)
-        self.tree.heading("filename", text="Filename")
+        self.tree.heading("filename", text="Filename", anchor="w")
         self.tree.heading("format", text="Format")
         self.tree.heading("size", text="Size")
-        self.tree.heading("status", text="Status")
+        self.tree.heading("status", text="Status", anchor="w")
         self.tree.column("filename", width=360)
         self.tree.column("format", width=70, anchor="center")
         self.tree.column("size", width=80, anchor="center")
@@ -3751,7 +3761,7 @@ class DocumentToAudioWizard:
             padding=(2, 2),
             command=self.preview_selected_voice,
         )
-        self.wizard_voice_preview_button.grid(row=0, column=1, padx=(4, 0))
+        self.wizard_voice_preview_button.grid(row=0, column=1, padx=(4, 12))
         self.app.voice_preview_buttons.append(self.wizard_voice_preview_button)
         add_tooltip(self.wizard_voice_preview_button, "Preview selected voice; click again to stop")
 
@@ -3773,7 +3783,7 @@ class DocumentToAudioWizard:
         self.wizard_speaker_wav_button = icon_button(
             settings_frame, "browse", text="Browse", command=self._pick_wizard_reference_wav
         )
-        self.wizard_speaker_wav_button.grid(row=2, column=5, sticky="e", pady=4)
+        self.wizard_speaker_wav_button.grid(row=2, column=5, sticky="w", pady=4, padx=(8, 0))
 
         self.wizard_speed_label = ttk.Label(settings_frame, text="Speed: 1.0x")
         self.wizard_speed_label.grid(row=3, column=0, sticky="w", pady=4)
@@ -3822,7 +3832,7 @@ class DocumentToAudioWizard:
             row=5, column=1, columnspan=4, sticky="ew", pady=4
         )
         icon_button(settings_frame, "folder", text="Browse", command=self._pick_output_folder).grid(
-            row=5, column=5, sticky="e", pady=4, padx=(8, 0)
+            row=5, column=5, sticky="w", pady=4, padx=(8, 0)
         )
 
         ttk.Label(settings_frame, text="Pages (all formats)").grid(row=6, column=0, sticky="w", pady=4)
@@ -3869,6 +3879,7 @@ class DocumentToAudioWizard:
             min(max(940, frame.winfo_reqwidth()), self.window.winfo_screenwidth()),
             min(frame.winfo_reqheight(), self.window.winfo_screenheight() - 60),
         )
+        space_form_labels(settings_frame)
 
     def _on_wizard_speed_changed(self, *args) -> None:
         if not hasattr(self, "wizard_speed_label"):
@@ -4753,10 +4764,10 @@ class LanguageLearningWizard:
         self.window.title("Language Learning Practice")
         set_initial_window_geometry(
             self.window,
-            width_fraction=0.90,
-            height_fraction=0.94,
-            min_width=900,
-            min_height=720,
+            width_fraction=0.72,
+            height_fraction=0.70,
+            min_width=960,
+            min_height=620,
         )
 
         # Load only normalized, canonical language settings.
@@ -4894,62 +4905,50 @@ class LanguageLearningWizard:
         # Settings panels
         settings_panels = ttk.Frame(main)
         settings_panels.grid(row=2, column=0, sticky="ew", pady=(0, 12))
-        settings_panels.columnconfigure(0, weight=1)
 
-        # Generator Settings
-        gen_frame = ttk.LabelFrame(settings_panels, text="Generator settings", padding=10)
-        gen_frame.grid(row=0, column=0, sticky="nsew")
-        gen_frame.columnconfigure(1, weight=1)
+        settings_panels.columnconfigure((0, 1), weight=1, uniform="panels")
+        sentences = ttk.LabelFrame(settings_panels, text="Sentences", padding=10)
+        sentences.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        focus = ttk.LabelFrame(settings_panels, text="Focus (optional)", padding=10)
+        focus.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
 
-        row = 0
-        ttk.Label(gen_frame, text="Level").grid(row=row, column=0, sticky="w", pady=4)
-        self.level_box = ttk.Combobox(gen_frame, textvariable=self.level_var, values=[0, 1, 2, 3], state="readonly", width=5)
-        self.level_box.grid(row=row, column=1, sticky="w", pady=4)
-        row += 1
+        def add_field(form, label: str, field) -> None:
+            row = form.grid_size()[1]
+            ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", pady=4)
+            field.grid(row=row, column=1, sticky="w", pady=4)
 
-        ttk.Label(gen_frame, text="Count").grid(row=row, column=0, sticky="w", pady=4)
-        make_validated_entry(gen_frame, self.count_var, validator="int", width=8).grid(row=row, column=1, sticky="w", pady=4)
-        row += 1
+        def add_note(form, text: str) -> None:
+            ttk.Label(form, text=text, style="Hint.TLabel", wraplength=420, justify="left").grid(
+                row=form.grid_size()[1], column=0, columnspan=2, sticky="w", pady=(4, 6)
+            )
 
-        ttk.Label(gen_frame, text="Max words").grid(row=row, column=0, sticky="w", pady=4)
-        make_validated_entry(gen_frame, self.max_length_var, validator="int", width=8).grid(row=row, column=1, sticky="w", pady=4)
-        row += 1
+        def number_field(form, variable, width: int = 8):
+            return make_validated_entry(form, variable, validator="int", width=width)
 
-        ttk.Label(gen_frame, text="Plural sentences (%)").grid(row=row, column=0, sticky="w", pady=4)
-        make_validated_entry(gen_frame, self.plural_percent_var, validator="int", width=8).grid(row=row, column=1, sticky="w", pady=4)
-        row += 1
+        self.level_box = ttk.Combobox(sentences, textvariable=self.level_var, values=[0, 1, 2, 3], state="readonly", width=5)
+        add_field(sentences, "Level", self.level_box)
+        add_field(sentences, "Number of sentences", number_field(sentences, self.count_var))
+        add_field(sentences, "Max words", number_field(sentences, self.max_length_var))
+        add_field(sentences, "Plural sentences (%)", number_field(sentences, self.plural_percent_var))
+        add_field(sentences, "Most common words only", number_field(sentences, self.top_n_var, 12))
+        add_field(sentences, "Seed", number_field(sentences, self.seed_var, 12))
+        add_note(sentences, "The last two are optional. The same seed gives the same sentences again.")
 
-        ttk.Label(gen_frame, text="Seed (optional)").grid(row=row, column=0, sticky="w", pady=4)
-        make_validated_entry(gen_frame, self.seed_var, validator="int", width=12).grid(row=row, column=1, sticky="w", pady=4)
-        row += 1
-
-        ttk.Label(gen_frame, text="Top N words (optional)").grid(row=row, column=0, sticky="w", pady=4)
-        make_validated_entry(gen_frame, self.top_n_var, validator="int", width=12).grid(row=row, column=1, sticky="w", pady=4)
-        row += 1
-
-        # Base word drill
-        ttk.Separator(gen_frame, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=8)
-        row += 1
-        ttk.Label(gen_frame, text="Base word (drill)").grid(row=row, column=0, sticky="w", pady=4)
-        make_validated_entry(gen_frame, self.base_word_var, width=18).grid(row=row, column=1, sticky="w", pady=4)
-        row += 1
-        ttk.Label(gen_frame, text="Min count").grid(row=row, column=0, sticky="w", pady=4)
-        make_validated_entry(gen_frame, self.base_word_count_var, validator="int", width=8).grid(row=row, column=1, sticky="w", pady=4)
-        row += 1
-
-        # Batch mode
-        ttk.Separator(gen_frame, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=8)
-        row += 1
-        ttk.Label(gen_frame, text="Template ID").grid(row=row, column=0, sticky="w", pady=4)
-        self.template_box = ttk.Combobox(gen_frame, textvariable=self.base_template_var, values=self._get_template_ids(), state="readonly", width=8)
-        self.template_box.grid(row=row, column=1, sticky="w", pady=4)
-        row += 1
-        ttk.Label(gen_frame, text="Vary role").grid(row=row, column=0, sticky="w", pady=4)
-        self.vary_role_box = ttk.Combobox(gen_frame, textvariable=self.vary_role_var, values=self._get_vary_roles(), state="readonly", width=10)
-        self.vary_role_box.grid(row=row, column=1, sticky="w", pady=4)
-        row += 1
-        ttk.Label(gen_frame, text="Vary words (comma-separated)").grid(row=row, column=0, sticky="w", pady=4)
-        make_validated_entry(gen_frame, self.vary_words_var, width=24).grid(row=row, column=1, sticky="w", pady=4)
+        add_note(focus, "Practise one word in many sentences:")
+        add_field(focus, "Base word", make_validated_entry(focus, self.base_word_var, width=18))
+        add_field(focus, "At least this many", number_field(focus, self.base_word_count_var))
+        add_note(focus, "Or keep one sentence pattern and swap a part of it:")
+        self.template_box = ttk.Combobox(
+            focus, textvariable=self.base_template_var, values=self._get_template_ids(), state="readonly", width=8
+        )
+        add_field(focus, "Pattern", self.template_box)
+        self.vary_role_box = ttk.Combobox(
+            focus, textvariable=self.vary_role_var, values=self._get_vary_roles(), state="readonly", width=10
+        )
+        add_field(focus, "Part to swap", self.vary_role_box)
+        add_field(focus, "Words (comma-separated)", make_validated_entry(focus, self.vary_words_var, width=24))
+        space_form_labels(sentences)
+        space_form_labels(focus)
 
         practice_frame = ttk.LabelFrame(main, text="Practice", padding=10)
         practice_frame.grid(row=3, column=0, sticky="ew", pady=(0, 12))
@@ -5068,13 +5067,13 @@ class LanguageLearningWizard:
             "preset": self.preset_var.get(),
             "language": normalize_learning_language(self.lang_var.get()),
             "level": self._whole_number(self.level_var, "Level", 0, 3),
-            "count": self._whole_number(self.count_var, "Count", 1),
+            "count": self._whole_number(self.count_var, "Number of sentences", 1),
             "max_length": self._whole_number(self.max_length_var, "Max words", 1),
             "plural_chance": self._whole_number(self.plural_percent_var, "Plural sentences (%)", 0, 100) / 100,
             "seed": seed,
-            "top_n": self._whole_number(self.top_n_var, "Top N words", 1) if self.top_n_var.get().strip() else None,
+            "top_n": self._whole_number(self.top_n_var, "Most common words only", 1) if self.top_n_var.get().strip() else None,
             "base_word": self.base_word_var.get().strip() or None,
-            "base_word_count": self._whole_number(self.base_word_count_var, "Min count", 1),
+            "base_word_count": self._whole_number(self.base_word_count_var, "At least this many", 1),
             "base_template": self.base_template_var.get().strip() or None,
             "vary_role": self.vary_role_var.get().strip() or None,
             "vary_words": self.vary_words_var.get().strip() or None,
@@ -5280,6 +5279,8 @@ class SettingsDialog:
         self._build_audio_tab()
         self._build_appearance_tab()
         self._build_advanced_tab()
+        for tab in self.notebook.winfo_children():
+            space_form_labels(tab)
 
         # Button bar
         btn_frame = ttk.Frame(body)
@@ -5416,8 +5417,6 @@ class SettingsDialog:
         ttk.Entry(dir_frame2, textvariable=self.advanced_pocket_dir_var).grid(row=0, column=0, sticky="ew")
         ttk.Button(dir_frame2, text="Browse…", command=lambda: self._pick_dir(self.advanced_pocket_dir_var)).grid(row=0, column=1, padx=(6, 0))
 
-        row += 1
-        ttk.Button(frame, text="Reset all settings to defaults", command=self._on_reset).grid(row=row, column=0, columnspan=2, pady=(12, 0))
 
     def _pick_dir(self, var: StringVar) -> None:
         folder = ask_directory_top(self.window, title="Choose Directory", initialdir=var.get())
@@ -5525,7 +5524,7 @@ class SettingsDialog:
                 return
             # Reopen with defaults
             self.window.destroy()
-            SettingsDialog(self.app)
+            self.app.settings_dialog = SettingsDialog(self.app)
 
 
 class App:
@@ -6178,6 +6177,8 @@ class App:
     def _confirm_exit(self) -> None:
         """Leave the app, asking once and naming anything that would be lost."""
         losses = [f"{name} is still running." for name in self._running_workers()]
+        if getattr(self, "voice_download_active", False):
+            losses.append("A voice is still downloading.")
         if self._text_dirty and self.get_text_content().strip():
             losses.append("Your text has changes that are not saved in a file.")
         if losses:

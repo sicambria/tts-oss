@@ -3,7 +3,7 @@
 **Type:** IMPROVEMENT
 **Date:** 2026-12-31
 **Branch:** `kaizen/full-review`
-**Status:** In progress
+**Status:** Done
 
 ## Why
 
@@ -58,6 +58,14 @@ The reasons are in the decision record.
 
 ## Standards & Guardrails Evidence
 
-- [x] Tests / shift-left: the class-level coverage exclusions being removed are at pyproject.toml:6; the gates that enforce coverage are .githooks/pre-push:1 and .githooks/pre-commit:14.
-- [x] Reused patterns / grounding: extends the existing THEMES registry and `apply_theme` in app.py:597, and the geometry helper at app.py:365; no new UI toolkit or dependency.
-- [x] Security / privacy: voice downloads become atomic and size-checked at app.py:1984; test and screenshot runs redirect settings so personal paths never reach the repository.
+- [x] Tests / shift-left: the real-window harness is at tests/conftest.py:1; the gates that enforce coverage are .githooks/pre-push:1 and .githooks/pre-commit:14.
+- [x] Reused patterns / grounding: extends the existing THEMES registry at app.py:510 and `apply_theme` at app.py:633, and the geometry helper at app.py:375; no new UI toolkit.
+- [x] Security / privacy: voice downloads are atomic and size-checked at app.py:2297; test and screenshot runs redirect settings so personal paths never reach the repository.
+
+## Outcome
+
+- Coverage without class-level exclusions rose from 65% to 95%.
+- Every window was rendered and viewed in all three themes; contrast is checked by tests.
+- `kaizen-gate` failed on every recorded GitHub run; its steps now pass on a fresh local clone.
+- Real speech engines were exercised only for XTTS, and only for producing audio of the right
+  length. Windows, macOS, and full dubbing runs with real models were not tried.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 from types import ModuleType
 from types import SimpleNamespace
 
@@ -109,7 +110,7 @@ def test_unfinished_number_never_traps_someone_in_the_window(learning):
 
 @pytest.mark.parametrize(
     ("field", "value", "label"),
-    [("count_var", "", "Count"), ("count_var", "0", "Count"), ("seed_var", "-", "Seed"), ("top_n_var", "-3", "Top N"),
+    [("count_var", "", "Number of"), ("count_var", "0", "Number of"), ("seed_var", "-", "Seed"), ("top_n_var", "-3", "Most common"),
      ("plural_percent_var", "101", "Plural"), ("pair_pause_var", "-1", "Pause"), ("max_length_var", "", "Max words")],
 )
 def test_number_problems_are_explained_by_name(learning, monkeypatch, field, value, label):
@@ -198,7 +199,9 @@ def test_closing_while_generating_does_not_wait_or_touch_the_editor(learning):
     wizard = learning.open_wizard()
     wizard._generate()
     learning.run_until(lambda: learning.calls)
+    started = time.monotonic()
     wizard._on_close()
+    assert time.monotonic() - started < 0.9
     assert wizard.worker.is_alive() and not wizard.window.winfo_exists()
     learning.gate.set()
     learning.run_until(lambda: not wizard.worker.is_alive())

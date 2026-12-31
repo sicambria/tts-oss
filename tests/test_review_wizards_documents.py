@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -312,7 +313,9 @@ def test_closing_during_a_run_is_immediate_and_quiet(docs, monkeypatch):
     assert docs.wizard.window.winfo_exists()
 
     monkeypatch.setattr(app_module.messagebox, "askyesno", lambda *_a, **_k: True)
-    docs.wizard._on_close()  # the engine is still blocked, so waiting for it would hang here
+    started = time.monotonic()
+    docs.wizard._on_close()  # the engine is still blocked, so waiting for it would freeze the app
+    assert time.monotonic() - started < 0.9
     assert docs.wizard.worker.is_alive() and not docs.wizard.window.winfo_exists()
     docs.engine.gate.set()
     docs.run_until(lambda: not docs.wizard.worker.is_alive())

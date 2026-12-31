@@ -68,7 +68,12 @@ class RealApp:
         outcome: list[bool] = []
 
         def poll() -> None:
-            if condition():
+            try:
+                met = condition()
+            except Exception:
+                self.root.quit()  # a broken condition should fail the test, not hang it
+                raise
+            if met:
                 outcome.append(True)
                 self.root.quit()
             elif time.monotonic() > deadline:
