@@ -98,6 +98,7 @@ voices/
 voices
 settings.json
 settings.json.bak
+settings.json.corrupt
 settings.json.tmp
 
 # Tool caches

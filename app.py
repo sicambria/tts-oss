@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import locale
+import logging
 import os
 import queue
 import re
@@ -11,9 +12,11 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import warnings
 import webbrowser
 from collections.abc import Collection
+from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import replace
 from enum import Enum
@@ -46,6 +49,7 @@ from tkinter import messagebox
 from tkinter import ttk
 
 from pydub import AudioSegment
+from pydub.exceptions import CouldntEncodeError
 
 MODEL_NAME = "tts_models/multilingual/multi-dataset/xtts_v2"
 DEFAULT_SPEAKER = "Ana Florence"
@@ -168,7 +172,7 @@ ENGINE_SUMMARIES: dict[str, str] = {
         "for; download more in the Voice Wizard. No voice cloning."
     ),
     ENGINE_XTTS: (
-        "XTTS v2 — highest quality, 7 languages. Use a built-in speaker or clone "
+        "XTTS v2 — highest quality, up to 17 languages. Use a built-in speaker or clone "
         "any voice from a reference clip. Larger download, slower on CPU."
     ),
     ENGINE_POCKET: (
@@ -867,13 +871,27 @@ def output_format_for_path(path: Path) -> str:
     return suffix[1:]
 
 
+@contextmanager
+def replacing_file(target: Path):
+    """Yield a temporary sibling that becomes ``target`` only when the block succeeds.
+
+    An interrupted or failed write therefore never damages a file already there.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(f".tts-{uuid.uuid4().hex}.part")
+    try:
+        yield partial
+        partial.replace(target)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
 def export_audio_segment(
     audio: AudioSegment,
     output_file: Path,
     bitrate: str | None = None,
     quality_params: list[str] | None = None,
 ) -> None:
-    output_file.parent.mkdir(parents=True, exist_ok=True)
     output_format = output_format_for_path(output_file)
     export_kwargs: dict[str, object] = {"format": output_format}
 
@@ -894,18 +912,21 @@ def export_audio_segment(
         target_rate = native_rate if native_rate in common_rates else 44100
         export_kwargs["parameters"] = ["-ar", str(target_rate)]
 
-    audio.export(output_file, **export_kwargs)
+    with replacing_file(output_file) as partial:
+        # pydub hands back the open file; close it so Windows allows the rename.
+        audio.export(partial, **export_kwargs).close()
 
 
 def export_wav_fallback(audio: AudioSegment, output_file: Path) -> None:
     """Write WAV using pure Python wave module as a fallback when ffmpeg is unavailable."""
-    output_file.parent.mkdir(parents=True, exist_ok=True)
     import wave
-    with wave.open(str(output_file), "wb") as wf:
-        wf.setnchannels(audio.channels)
-        wf.setsampwidth(audio.sample_width)
-        wf.setframerate(audio.frame_rate)
-        wf.writeframes(audio.raw_data)
+
+    with replacing_file(output_file) as partial:
+        with wave.open(str(partial), "wb") as wf:
+            wf.setnchannels(audio.channels)
+            wf.setsampwidth(audio.sample_width)
+            wf.setframerate(audio.frame_rate)
+            wf.writeframes(audio.raw_data)
 
 
 def export_audio_with_fallback(
@@ -918,16 +939,15 @@ def export_audio_with_fallback(
     output_format = output_format_for_path(output_file)
     try:
         export_audio_segment(audio, output_file, bitrate, quality_params)
-    except Exception as exc:
-        if output_format in {"mp3", "ogg"}:
-            # Try WAV fallback
-            wav_path = output_file.with_suffix(".wav")
-            export_wav_fallback(audio, wav_path)
-            raise RuntimeError(
-                f"MP3/OGG export failed (ffmpeg issue: {exc}). "
-                f"Fell back to WAV: {wav_path}"
-            ) from exc
-        raise
+    except (CouldntEncodeError, OSError) as exc:
+        if output_format not in {"mp3", "ogg"}:
+            raise
+        wav_path = unique_output_path(output_file.with_suffix(".wav"))
+        export_wav_fallback(audio, wav_path)
+        raise RuntimeError(
+            f"The {output_format.upper()} file could not be created, so your audio was saved "
+            f"as WAV instead: {wav_path}. (Details: {exc})"
+        ) from exc
 
 
 def mp3_sample_rate_for_bitrate(bitrate: str) -> int:
@@ -1718,23 +1738,50 @@ DEFAULT_DOCUMENT_CONVERSION_SETTINGS: dict[str, object] = {
 # imported here so settings normalization and tests keep working.
 from dubbing.config import DEFAULT_DUBBING_SETTINGS  # noqa: E402
 
+# What load_app_settings() had to do about an unreadable file; empty when all is well.
+SETTINGS_NOTICE: str = ""
+
+
+def _read_settings_file(path: Path) -> dict:
+    """Parse a settings file; raises OSError or ValueError when it cannot be used."""
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(settings, dict):
+        raise ValueError("the file does not contain a settings object")
+    return settings
+
 
 def load_app_settings() -> dict:
+    """Read the saved settings, recovering from the last good backup if they are damaged."""
+    global SETTINGS_NOTICE
+    SETTINGS_NOTICE = ""
     if not APP_SETTINGS_PATH.exists():
         return _default_settings_dict()
     try:
-        settings = json.loads(APP_SETTINGS_PATH.read_text(encoding="utf-8"))
-    except Exception as exc:
-        import logging
-        logging.warning(f"Corrupted settings.json, using defaults: {exc}")
-        # Backup corrupted file
+        return normalize_app_settings(_read_settings_file(APP_SETTINGS_PATH))
+    except (OSError, ValueError) as exc:  # ValueError covers bad JSON and bad encoding
+        reason = exc
+
+    backup_path = APP_SETTINGS_PATH.with_suffix(".json.bak")
+    corrupt_path = APP_SETTINGS_PATH.with_suffix(".json.corrupt")
+    try:
+        APP_SETTINGS_PATH.replace(corrupt_path)
+        kept = f"The unreadable file is kept as {corrupt_path.name}."
+    except OSError:
+        kept = f"The unreadable file is still at {APP_SETTINGS_PATH}."
+    try:
+        settings = normalize_app_settings(_read_settings_file(backup_path))
+        outcome = "so your last saved backup was restored. Your most recent changes may need to be set again."
+    except (OSError, ValueError):
+        settings = _default_settings_dict()
+        outcome = "and no usable backup was found, so the app started with its default settings."
+    else:
         try:
-            backup_path = APP_SETTINGS_PATH.with_suffix(".json.bak")
-            APP_SETTINGS_PATH.rename(backup_path)
-        except Exception:
-            pass
-        settings = {}
-    return normalize_app_settings(settings)
+            shutil.copyfile(backup_path, APP_SETTINGS_PATH)
+        except OSError as exc:
+            logging.warning("Could not write the restored settings: %s", exc)
+    SETTINGS_NOTICE = f"Your settings file could not be read, {outcome} {kept}"
+    logging.warning("%s (%s)", SETTINGS_NOTICE, reason)
+    return settings
 
 
 def _default_settings_dict() -> dict:
@@ -1840,7 +1887,7 @@ def normalize_app_settings(raw_settings: object) -> dict:
     # Preserve deliberate light/dark/high-contrast choices, but make legacy
     # system settings deterministic and light.
     theme = settings["ui"].get("theme")
-    settings["ui"]["theme"] = theme if theme in THEMES and theme != "system" else "light"
+    settings["ui"]["theme"] = theme if isinstance(theme, str) and theme in THEMES else "light"
     settings["language_learning"]["language"] = normalize_learning_language(
         settings["language_learning"].get("language")
     )
@@ -1861,11 +1908,10 @@ def save_app_settings(settings: dict) -> None:
     """Persist settings atomically while retaining the previous valid file."""
     if APP_SETTINGS_PATH.exists():
         try:
-            APP_SETTINGS_PATH.with_suffix(".json.bak").write_text(
-                APP_SETTINGS_PATH.read_text(encoding="utf-8"), encoding="utf-8"
-            )
-        except OSError:
-            pass
+            _read_settings_file(APP_SETTINGS_PATH)  # never let damage replace the good backup
+            shutil.copyfile(APP_SETTINGS_PATH, APP_SETTINGS_PATH.with_suffix(".json.bak"))
+        except (OSError, ValueError) as exc:
+            logging.warning("The previous settings were not backed up: %s", exc)
     temp_path = APP_SETTINGS_PATH.with_suffix(".json.tmp")
     temp_path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
     temp_path.replace(APP_SETTINGS_PATH)
@@ -1963,16 +2009,18 @@ PIPER_PREVIEW_TEXTS: dict[str, str] = {
 
 
 def piper_download_files(voice_info: dict, voice_dir: Path) -> list[PiperDownloadFile]:
-    """Resolve the .onnx/.onnx.json catalog files that are still missing on disk."""
+    """Resolve the .onnx/.onnx.json catalog files that are missing or incomplete on disk."""
     result: list[PiperDownloadFile] = []
     for rel_path in voice_info.get("files", {}):
         if not rel_path.endswith((".onnx", ".onnx.json")):
             continue
         local_path = voice_dir / Path(rel_path).name
-        if local_path.exists() and local_path.stat().st_size > 0:
-            continue
         entry = voice_info["files"][rel_path]
         size = int(entry.get("size_bytes", 0)) if isinstance(entry, dict) else 0
+        if local_path.exists():
+            local_size = local_path.stat().st_size
+            if local_size == size or (local_size > 0 and size <= 0):
+                continue
         result.append(PiperDownloadFile(rel_path, local_path, size))
     return result
 
@@ -1989,34 +2037,32 @@ def stream_download(
 ) -> None:
     """Stream `url` to `dest`, calling ``on_progress(done_bytes, total_bytes)`` per chunk.
 
-    A ``total_bytes`` of 0 signals that the total length is unknown. On failure the
-    partial destination file is removed so a later retry does not mistake it for a
-    complete download.
+    A ``total_bytes`` of 0 signals that the total length is unknown. ``dest`` appears
+    only once the download is complete; a dropped connection raises ``OSError`` and
+    leaves nothing behind, so a retry starts fresh.
     """
-    try:
-        with urlopen(url, timeout=60) as response:
-            total_bytes = 0
-            length_header = response.headers.get("Content-Length")
-            if length_header:
-                try:
-                    total_bytes = int(length_header)
-                except ValueError:
-                    total_bytes = 0
-            done_bytes = 0
-            with open(dest, "wb") as out_file:
-                while True:
-                    chunk = response.read(chunk_size)
-                    if not chunk:
-                        break
-                    out_file.write(chunk)
-                    done_bytes += len(chunk)
-                    on_progress(done_bytes, total_bytes)
-    except Exception:
-        try:
-            dest.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    with replacing_file(dest) as partial, urlopen(url, timeout=60) as response:
+        total_bytes = 0
+        length_header = response.headers.get("Content-Length")
+        if length_header:
+            try:
+                total_bytes = int(length_header)
+            except ValueError:
+                total_bytes = 0
+        done_bytes = 0
+        with open(partial, "wb") as out_file:
+            while True:
+                chunk = response.read(chunk_size)
+                if not chunk:
+                    break
+                out_file.write(chunk)
+                done_bytes += len(chunk)
+                on_progress(done_bytes, total_bytes)
+        if total_bytes and done_bytes != total_bytes:
+            raise OSError(
+                f"the connection ended early ({done_bytes} of {total_bytes} bytes arrived). "
+                "Please check your connection and try again"
+            )
 
 
 def piper_voice_files(voice_code: str, voice_dir: Path) -> list[Path]:
