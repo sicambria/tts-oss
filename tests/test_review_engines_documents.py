@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from app import DocumentExtractor
+from app import chapters_from_blocks
 from app import html_text_blocks
 
 
@@ -162,3 +163,8 @@ def test_mobi_html_does_not_split_words(monkeypatch, tmp_path):
     monkeypatch.setattr(mobi, "extract", lambda _path: (str(page.parent), str(page)))
     assert DocumentExtractor.extract_text(tmp_path / "book.mobi") == "Hello.\n\nAgain."
     assert not page.parent.exists()
+
+
+def test_headings_in_a_row_and_at_the_end_are_kept():
+    blocks = [(1, "Part One"), (2, "Chapter 1"), (None, "Text."), (1, "The End")]
+    assert chapters_from_blocks(blocks, None) == [("Part One / Chapter 1", "Text.\n\nThe End")]

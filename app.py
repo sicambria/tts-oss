@@ -422,19 +422,19 @@ def _prepare_file_parent(parent: Tk | Toplevel) -> Tk | Toplevel:
     """
     try:
         parent.deiconify()
-    except Exception:
+    except TclError:
         pass
     try:
         parent.lift()
-    except Exception:
+    except TclError:
         pass
     try:
         parent.attributes("-topmost", True)
-    except Exception:
+    except TclError:
         pass
     try:
         parent.update_idletasks()
-    except Exception:
+    except TclError:
         pass
     return parent
 
@@ -442,11 +442,11 @@ def _prepare_file_parent(parent: Tk | Toplevel) -> Tk | Toplevel:
 def _restore_file_parent(parent: Tk | Toplevel) -> None:
     try:
         parent.attributes("-topmost", False)
-    except Exception:
+    except TclError:
         pass
     try:
         parent.lift()
-    except Exception:
+    except TclError:
         pass
 
 
@@ -971,7 +971,7 @@ _DENSE_CLAUSE_ENDS = "，、；："
 _DENSE_SCRIPT = re.compile(r"[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]")
 
 
-def _chunk_tokens(text: str, max_chars: int) -> list[re.Match[str]]:
+def _chunk_tokens(text: str, max_chars: int, start: int = 0) -> list[re.Match[str]]:
     """Words of ``text``, dividing Chinese and Japanese runs longer than ``max_chars``.
 
     Those scripts put no spaces between sentences, so a whole page can be one
@@ -985,7 +985,7 @@ def _chunk_tokens(text: str, max_chars: int) -> list[re.Match[str]]:
         rf"|.{{1,{max_chars}}}"
     )
     tokens: list[re.Match[str]] = []
-    for word in re.finditer(r"\S+", text):
+    for word in re.compile(r"\S+").finditer(text, start):
         if word.end() - word.start() <= max_chars or not _DENSE_SCRIPT.search(word.group()):
             tokens.append(word)
         else:
@@ -997,7 +997,8 @@ def find_word_start_offset(text: str, offset: int) -> int | None:
     clamped = max(0, min(offset, len(text)))
     for match in re.finditer(r"\S+", text):
         if match.start() <= clamped < match.end():
-            return match.start()
+            # Without spaces there is no word start to go back to, so begin right here.
+            return clamped if _DENSE_SCRIPT.search(match.group()) else match.start()
         if match.start() > clamped:
             return match.start()
     return None
@@ -1050,22 +1051,13 @@ def chunk_text_with_offsets(
     max_chars: int = MAX_CHARS_PER_CHUNK,
     start_offset: int = 0,
 ) -> list[TextChunk]:
-    matches = _chunk_tokens(text, max_chars)
-    if not matches:
-        return []
-
     effective_start = find_word_start_offset(text, start_offset)
     if effective_start is None:
         return []
-
-    start_index = 0
-    for index, match in enumerate(matches):
-        if match.start() >= effective_start:
-            start_index = index
-            break
+    matches = _chunk_tokens(text, max_chars, effective_start)
 
     chunks: list[TextChunk] = []
-    chunk_start_index = start_index
+    chunk_start_index = 0
     while chunk_start_index < len(matches):
         chunk_start = matches[chunk_start_index].start()
         fitting_end_index = chunk_start_index - 1
@@ -1293,14 +1285,19 @@ def chapters_from_blocks(
     content: list[str] = []
     for level, text in blocks:
         if level is not None and (max_level is None or level <= max_level):
+            heading = " ".join(text.split())
             if content:
                 chapters.append((title, "\n\n".join(content)))
-            title = " ".join(text.split())
-            content = []
+                title, content = heading, []
+            else:  # headings in a row, such as "Part One" then "Chapter 1", belong together
+                title = f"{title} / {heading}" if title else heading
         else:
             content.append(text)
     if content:
         chapters.append((title, "\n\n".join(content)))
+    elif title and chapters:  # a closing heading with nothing after it, such as "The End"
+        last_title, last_content = chapters[-1]
+        chapters[-1] = (last_title, f"{last_content}\n\n{title}")
     return chapters
 
 
@@ -2951,16 +2948,17 @@ class AudioPlayer:
         self._ready = False
         self._paused = False
         self._active = False
-        self._session: object | None = None
+        self._session: threading.Event | None = None
         self._playback = 0
         self._lock = threading.RLock()
 
-    def begin_session(self, session: object) -> None:
+    def begin_session(self, session: threading.Event) -> None:
+        """Start a reading; ``session`` is the event that tells its worker to stop."""
         with self._lock:
             self._session = session
             self._paused = False
 
-    def end_session(self, session: object) -> None:
+    def end_session(self, session: threading.Event) -> None:
         """End ``session`` unless a newer one has already taken over."""
         with self._lock:
             if self._session is session:
@@ -3059,6 +3057,8 @@ class AudioPlayer:
                 import pygame
 
                 pygame.mixer.music.stop()
+            if self._session is not None:
+                self._session.set()  # whoever stops playback also ends the reading behind it
             self._session = None
             self._paused = False
             self._active = False
@@ -6546,7 +6546,7 @@ class App:
             show_error(
                 self.root, "Dubbing Studio unavailable",
                 f"Could not load the Dubbing Studio module: {exc}\n\n"
-                "For full dubbing install: ./setup.sh --with-dubbing",
+                "For full dubbing install: ./setup.sh --with-dubbing (Windows: .\\setup.ps1 -WithDubbing)",
             )
             return
         from dubbing import dub_language_code
@@ -6573,7 +6573,7 @@ class App:
             "Voices: XTTS v2 clones the original voice from the input; Piper uses "
             "an installed voice for the target language; Pocket TTS only covers "
             "English, French, German, Portuguese, Italian, and Spanish. "
-            "Full deps: pip install -r requirements-dubbing.txt or ./setup.sh --with-dubbing.\n"
+            "Full deps: pip install -r requirements-dubbing.txt or ./setup.sh --with-dubbing\n(Windows: .\\setup.ps1 -WithDubbing).\n"
             "Model caches: ~/.cache/huggingface, ~/.cache/audio-separator.",
         )
 

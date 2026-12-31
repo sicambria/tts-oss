@@ -47,7 +47,7 @@ models you choose to download. A GPU helps XTTS but is not required.
 
 Setup installs the Python packages and three Piper voices: `hu_HU-anna-medium`,
 `en_US-lessac-medium`, and `en_GB-alan-medium`. To include the dubbing extras on
-Linux or macOS, run `./setup.sh --with-dubbing`.
+Linux or macOS, run `./setup.sh --with-dubbing`; on Windows, run `.\setup.ps1 -WithDubbing`.
 
 **Linux notes.** Install `python3-tk` and your distribution's SDL audio libraries. If
 icons or accented letters appear as boxes, your Python was built without Xft font

@@ -206,6 +206,14 @@ def test_chinese_text_is_divided_at_sentences_and_keeps_every_character():
     assert all(text[chunk.start:chunk.end] == chunk.text for chunk in chunks)
 
 
+def test_reading_chinese_can_start_in_the_middle_of_a_line():
+    text = "今天天气很好。我们去公园散步。"
+    start = text.index("我们")
+    assert app.find_word_start_offset(text, start) == start
+    [chunk] = chunk_text_with_offsets(text, start_offset=start)
+    assert (chunk.text, chunk.start) == ("我们去公园散步。", start)
+
+
 def test_long_chinese_sentence_breaks_at_clauses_then_at_the_limit():
     clauses = "我们一起去公园散步，" * 20
     assert all(part.text.endswith("，") for part in chunk_text_with_offsets(clauses, 80))
