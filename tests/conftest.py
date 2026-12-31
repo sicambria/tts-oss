@@ -10,6 +10,11 @@ from pathlib import Path
 
 import pytest
 
+# A commit from a linked worktree exports GIT_DIR to its hooks, and the hooks run this suite.
+# Without this, a test's `git init` in a temporary folder would rewrite the real repository.
+for _name in [name for name in os.environ if name.startswith("GIT_")]:
+    del os.environ[_name]
+
 _xvfb: subprocess.Popen | None = None
 
 

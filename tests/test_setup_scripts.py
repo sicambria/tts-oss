@@ -102,6 +102,14 @@ def test_install_hooks_uses_the_full_chain_from_any_folder(tmp_path):
     assert (ROOT / configured.stdout.strip() / "pre-commit").is_file()
 
 
+def test_the_suite_never_inherits_a_git_repository_from_a_hook(tmp_path):
+    """A hook's GIT_DIR made `git init` in a test mark the real repository as bare."""
+    code = "import os, runpy; runpy.run_path('tests/conftest.py'); print([n for n in os.environ if n.startswith('GIT_')])"
+    env = {**os.environ, "GIT_DIR": str(tmp_path), "GIT_INDEX_FILE": str(tmp_path / "index")}
+    result = subprocess.run([sys.executable, "-c", code], env=env, cwd=ROOT, capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == "[]"
+
+
 @posix
 def test_separator_script_uses_the_shared_installer(tmp_path):
     """The script must run the same pinned install as the app, from any folder."""
