@@ -220,6 +220,7 @@ def test_progress_updates_are_throttled(voices):
 
 
 def test_delete_asks_first_and_replaces_the_default(voices, monkeypatch):
+    voices.app.language_display.set("Hungarian")  # the fallback voice follows the chosen language
     install(voices.folder)
     voices.app.reload_piper_voices()
     wizard = voices.open_wizard({CODE: catalog_entry()})

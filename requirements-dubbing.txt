@@ -1,5 +1,6 @@
 faster-whisper==1.2.1
 transformers==4.46.3
+requests>=2.33.0
 sentencepiece
 srt
 # Pure-Python Hunspell (wheel, no sudo, no C build). Reads system

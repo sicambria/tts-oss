@@ -10,6 +10,9 @@
 3. Require `pillow` 13.0.0 or newer and Python 3.11 exactly. Older Pillow versions have dozens of known problems, and version 13 needs Python 3.11. The README already asked for 3.11, and Pocket TTS already ruled out 3.9.
 4. Leave `osv-scan` failing for two known reasons. Pillow has one finding without a released fix, in `ImageMath`, which this app does not use. The other is `transformers` 4.46.3: Coqui TTS 0.22.0 is only known to work with that version. Hiding the finding would make the scan look better than the situation is.
 
+5. In `.harness/scripts/lib/identity.mjs`, ignore the login name `runner` as a bare word when running on GitHub Actions. That shared login identifies nobody, and the file's own notes already said the rule should add nothing there. It had flagged 19 ordinary uses of the word. Paths such as `/home/<user>/` are still caught, there and everywhere else.
+6. State `requests` 2.33 or newer for dubbing. It arrives through other packages, and the scan otherwise assumes a very old version.
+
 ## Follow-up
 
 Moving to the maintained Coqui fork (`coqui-tts`) could allow a newer `transformers`. It needs a real listening test in every XTTS language, so it deserves its own change.
