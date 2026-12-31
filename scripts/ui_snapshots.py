@@ -20,6 +20,7 @@ from PIL import ImageGrab
 import app as app_module
 from dubbing.ui_wizard import DubbingWizard
 
+MENU_BAR_HEIGHT = 32
 SAMPLE_TEXT = (
     "The lighthouse keeper opened the window and listened.\n\n"
     "Far below, the tide was turning. Őrült tűző nap, árvíztűrő tükörfúrógép — accents should render cleanly.\n"
@@ -31,7 +32,9 @@ def capture(widget, path: Path) -> None:
         widget.update_idletasks()
         widget.update()
     x, y = widget.winfo_rootx(), widget.winfo_rooty()
-    box = (x, y, x + widget.winfo_width(), y + widget.winfo_height())
+    if isinstance(widget, Tk):
+        y -= MENU_BAR_HEIGHT
+    box = (x, y, x + widget.winfo_width(), widget.winfo_rooty() + widget.winfo_height())
     ImageGrab.grab(bbox=box, xdisplay=widget.winfo_screen()).save(path)
     print(path)
 
@@ -41,11 +44,14 @@ def snapshot_theme(theme: str, out: Path, size: str) -> None:
     app_module.save_app_settings(settings)
     root = Tk()
     app = app_module.App(root)
-    root.geometry(size + "+0+0")
+    root.geometry(size + f"+0+{MENU_BAR_HEIGHT}")
     capture(root, out / f"{theme}-main-empty.png")
-    app._hide_text_placeholder()
     app.text.insert("1.0", SAMPLE_TEXT)
     capture(root, out / f"{theme}-main-text.png")
+    app._toggle_log()
+    root.geometry(f"900x680+0+{MENU_BAR_HEIGHT}")
+    capture(root, out / f"{theme}-main-small.png")
+    app._toggle_log()
     windows = {
         "voices": app_module.PiperVoiceWizard,
         "documents": app_module.DocumentToAudioWizard,
@@ -54,7 +60,7 @@ def snapshot_theme(theme: str, out: Path, size: str) -> None:
         "dubbing": DubbingWizard,
     }
     # The voice catalogue would otherwise be fetched from the network.
-    app_module.PiperVoiceWizard.refresh_catalog = lambda self: None
+    app_module.PiperVoiceWizard.load_catalog = lambda self: None
     for name, factory in windows.items():
         window = factory(app).window
         window.lift()

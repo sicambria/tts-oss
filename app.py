@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import json
 import locale
 import os
@@ -46,6 +47,8 @@ from tkinter import messagebox
 from tkinter import ttk
 
 from pydub import AudioSegment
+
+from ui_icons import icon_png
 
 MODEL_NAME = "tts_models/multilingual/multi-dataset/xtts_v2"
 DEFAULT_SPEAKER = "Ana Florence"
@@ -160,20 +163,20 @@ POCKET_DEFAULT_VOICE_FOR_LANG: dict[str, str] = {
 # user can make an informed choice rather than guessing.
 ENGINE_SUMMARIES: dict[str, str] = {
     ENGINE_AUTO: (
-        "Auto picks the engine for you: a reference clip clones the voice with "
-        "XTTS, otherwise the local Piper voice is used."
+        "Picks an engine for you: a reference recording is cloned with XTTS, "
+        "otherwise your local Piper voice speaks."
     ),
     ENGINE_PIPER: (
-        "Piper — fast, fully offline. Speaks whichever languages you have voices "
-        "for; download more in the Voice Wizard. No voice cloning."
+        "Fast and fully offline. Speaks every language you have a voice for; "
+        "add more with the + button. No voice cloning."
     ),
     ENGINE_XTTS: (
-        "XTTS v2 — highest quality, 7 languages. Use a built-in speaker or clone "
-        "any voice from a reference clip. Larger download, slower on CPU."
+        f"Highest quality, {len(XTTS_LANGUAGES)} languages. Pick a built-in speaker, or clone a "
+        "voice from a recording. Large download, slower on CPU."
     ),
     ENGINE_POCKET: (
-        "Pocket TTS — lightweight neural voices for 6 languages. Choose a built-in "
-        "voice or clone one from a reference clip."
+        f"Lightweight neural voices for {len(POCKET_LANGUAGES)} languages. Pick a built-in "
+        "voice, or clone one from a recording."
     ),
 }
 
@@ -286,62 +289,25 @@ FONT_BODY = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
 FONT_MONO = "Consolas" if sys.platform == "win32" else "Liberation Mono"
 
 
-def make_playback_icon(master, kind: str) -> PhotoImage:
-    """Create small bitmap controls without relying on platform font glyphs."""
-    image = PhotoImage(master=master, width=16, height=16)
-    color = ACCENT
-    if kind == "pause":
-        image.put(color, to=(3, 2, 6, 14))
-        image.put(color, to=(10, 2, 13, 14))
-    elif kind == "resume":
-        for x, top, bottom in ((4, 2, 14), (5, 3, 13), (6, 4, 12), (7, 5, 11), (8, 6, 10), (9, 7, 9)):
-            image.put(color, to=(x, top, x + 1, bottom))
-    elif kind == "stop":
-        image.put(color, to=(3, 3, 13, 13))
-    elif kind == "load":
-        image.put(color, to=(2, 5, 14, 13))
-        image.put(TEXT_BG, to=(3, 7, 13, 12))
-        image.put(color, to=(3, 3, 8, 6))
-    elif kind == "generate":
-        for x, height in ((3, 5), (6, 10), (9, 7), (12, 12)):
-            image.put(color, to=(x, 14 - height, x + 2, 14))
-    elif kind == "options":
-        for x, knob_y in ((4, 5), (8, 10), (12, 7)):
-            image.put(color, to=(x, 2, x + 1, 14))
-            image.put(color, to=(x - 2, knob_y - 1, x + 3, knob_y + 1))
-    elif kind in {"add", "browse", "preview"}:
-        image.put(color, to=(7, 2, 9, 14))
-        image.put(color, to=(2, 7, 14, 9))
-        if kind == "browse":
-            image.put(TEXT_BG, to=(8, 7, 14, 9))
-            image.put(color, to=(10, 5, 14, 7))
-        elif kind == "preview":
-            image.put(TEXT_BG, to=(9, 7, 14, 9))
-            for x, top, bottom in ((10, 5, 11), (12, 3, 13)):
-                image.put(color, to=(x, top, x + 1, bottom))
-    elif kind in {"remove", "clear"}:
-        image.put(color, to=(3, 4, 13, 6))
-        image.put(color, to=(4, 6, 12, 14))
-        image.put(TEXT_BG, to=(6, 7, 7, 12))
-        image.put(TEXT_BG, to=(9, 7, 10, 12))
-        image.put(color, to=(5, 2, 11, 4))
-    elif kind in {"close", "cancel"}:
-        for offset in range(0, 8):
-            image.put(color, to=(4 + offset, 4 + offset, 6 + offset, 6 + offset))
-            image.put(color, to=(10 - offset, 4 + offset, 12 - offset, 6 + offset))
-    elif kind == "start":
-        image.put(color, to=(4, 2, 6, 14))
-        image.put(color, to=(6, 4, 8, 12))
-        image.put(color, to=(8, 6, 10, 10))
-        image.put(color, to=(10, 7, 13, 9))
-    elif kind == "folder":
-        image.put(color, to=(2, 4, 14, 13))
-        image.put(color, to=(3, 2, 8, 5))
-    return image
+def make_playback_icon(master, kind: str, color: str | None = None) -> PhotoImage:
+    """Draw a small control icon without relying on platform font glyphs."""
+    # Tk reports pixels per point; 96 dpi is 4/3. Grow icons with the text on dense displays.
+    scale = max(1.0, float(master.tk.call("tk", "scaling")) * 72 / 96)
+    return PhotoImage(master=master, data=icon_png(kind, color or ACCENT, round(16 * scale)))
+
+
+def set_button_icon(button, kind: str, *, on_accent: bool = False) -> None:
+    """Give a button a themed icon with a clear disabled look; retheme_widgets() keeps it current."""
+    colors = THEMES[CURRENT_THEME]
+    normal = make_playback_icon(button, kind, colors["on_accent"] if on_accent else colors["accent"])
+    disabled = make_playback_icon(button, kind, colors["disabled_fg"])
+    button._themed_icon = (kind, on_accent)
+    button._themed_icon_images = (normal, disabled)  # ttk keeps no reference of its own
+    button.configure(image=(normal, "disabled", disabled))
 
 
 def add_tooltip(widget, text: str) -> None:
-    """Provide a text label for icon-only controls."""
+    """Describe a control on hover and on keyboard focus."""
     popup: Toplevel | None = None
 
     def show(_event=None) -> None:
@@ -351,7 +317,7 @@ def add_tooltip(widget, text: str) -> None:
         popup = Toplevel(widget)
         popup.wm_overrideredirect(True)
         popup.geometry(f"+{widget.winfo_rootx()}+{widget.winfo_rooty() + widget.winfo_height() + 4}")
-        ttk.Label(popup, text=text, padding=(6, 3)).pack()
+        ttk.Label(popup, text=text, padding=(8, 4), style="Tooltip.TLabel").pack()
 
     def hide(_event=None) -> None:
         nonlocal popup
@@ -359,8 +325,10 @@ def add_tooltip(widget, text: str) -> None:
             popup.destroy()
             popup = None
 
-    widget.bind("<Enter>", show, add="+")
-    widget.bind("<Leave>", hide, add="+")
+    for event in ("<Enter>", "<FocusIn>"):
+        widget.bind(event, show, add="+")
+    for event in ("<Leave>", "<FocusOut>", "<ButtonPress>", "<Destroy>"):
+        widget.bind(event, hide, add="+")
 
 
 def set_initial_window_geometry(
@@ -494,83 +462,106 @@ def sanitize_filename(name: str) -> str:
     return re.sub(r'[<>:"/\\|?*]', '_', name).strip().rstrip('.')
 
 
-SURFACE_BG = "#f4f6fb"
-CARD_BG = "#ffffff"
-ACCENT = "#2563eb"
-ACCENT_ACTIVE = "#1d4ed8"
-MUTED_TEXT = "#52607a"
-TEXT_BG = "#fbfcfe"
-TEXT_BORDER = "#d7deea"
-TEXT_PLACEHOLDER = "Type or paste text here, then click Generate Audio."
-READ_ALOUD_HIGHLIGHT = "#fff3bf"
+TEXT_PLACEHOLDER = "Type or paste text here, then choose Generate audio or Read aloud."
 
+# Every pair that carries text meets WCAG AA (4.5:1); icons, field borders and focus
+# rings meet 3:1. tests/test_theme.py checks this for each theme.
 THEMES: dict[str, dict[str, str]] = {
     "light": {
-        "surface_bg": "#f4f6fb",
+        "surface_bg": "#f5f7fb",
         "card_bg": "#ffffff",
         "accent": "#2563eb",
         "accent_active": "#1d4ed8",
+        "accent_fill": "#2563eb",
+        "on_accent": "#ffffff",
         "muted_text": "#52607a",
-        "text_bg": "#fbfcfe",
+        "disabled_fg": "#6b7588",
+        "text_bg": "#ffffff",
         "text_border": "#d7deea",
+        "field_border": "#7b859a",
+        "select_bg": "#c7dbff",
         "log_bg": "#eef2ff",
         "log_fg": "#172554",
-        "read_aloud_highlight": "#fff3bf",
+        "read_aloud_highlight": "#ffe58a",
         "header_fg": "#101828",
         "label_fg": "#0f172a",
         "button_bg": "#ffffff",
         "button_fg": "#0f172a",
-        "button_active_bg": "#eef2ff",
-        "notebook_tab_bg": "#ffffff",
+        "button_active_bg": "#e6ecfb",
+        "error_fg": "#b91c1c",
+        "error_bg": "#fff1f2",
+        "notebook_tab_bg": "#e9edf6",
         "notebook_tab_fg": "#0f172a",
-        "notebook_tab_selected_bg": "#2563eb",
-        "notebook_tab_selected_fg": "#ffffff",
+        "notebook_tab_selected_bg": "#ffffff",
+        "notebook_tab_selected_fg": "#1d4ed8",
     },
     "dark": {
-        "surface_bg": "#1e1e2e",
-        "card_bg": "#282838",
-        "accent": "#3b82f6",
-        "accent_active": "#2563eb",
-        "muted_text": "#9ca3af",
-        "text_bg": "#1e1e2e",
-        "text_border": "#374151",
-        "log_bg": "#0f0f1a",
-        "log_fg": "#e5e7eb",
-        "read_aloud_highlight": "#3d2b00",
-        "header_fg": "#e5e7eb",
-        "label_fg": "#e5e7eb",
-        "button_bg": "#282838",
-        "button_fg": "#e5e7eb",
-        "button_active_bg": "#374151",
-        "notebook_tab_bg": "#282838",
-        "notebook_tab_fg": "#e5e7eb",
-        "notebook_tab_selected_bg": "#3b82f6",
-        "notebook_tab_selected_fg": "#ffffff",
+        "surface_bg": "#181a20",
+        "card_bg": "#22252d",
+        "accent": "#6ea8fe",
+        "accent_active": "#1d4ed8",
+        "accent_fill": "#2563eb",
+        "on_accent": "#ffffff",
+        "muted_text": "#a3abb9",
+        "disabled_fg": "#8b93a3",
+        "text_bg": "#1d2027",
+        "text_border": "#363b47",
+        "field_border": "#7a8394",
+        "select_bg": "#2f4f86",
+        "log_bg": "#121419",
+        "log_fg": "#dfe3ea",
+        "read_aloud_highlight": "#5a4300",
+        "header_fg": "#f3f5f9",
+        "label_fg": "#e6e8ee",
+        "button_bg": "#2a2e38",
+        "button_fg": "#e6e8ee",
+        "button_active_bg": "#373d4a",
+        "error_fg": "#fca5a5",
+        "error_bg": "#46191d",
+        "notebook_tab_bg": "#22252d",
+        "notebook_tab_fg": "#e6e8ee",
+        "notebook_tab_selected_bg": "#181a20",
+        "notebook_tab_selected_fg": "#8dbbff",
     },
     "high_contrast": {
         "surface_bg": "#ffffff",
         "card_bg": "#ffffff",
         "accent": "#0037a6",
         "accent_active": "#001f61",
+        "accent_fill": "#0037a6",
+        "on_accent": "#ffffff",
         "muted_text": "#1f2937",
+        "disabled_fg": "#4b5563",
         "text_bg": "#ffffff",
         "text_border": "#111827",
-        "log_bg": "#f3f4f6",
-        "log_fg": "#111827",
+        "field_border": "#000000",
+        "select_bg": "#ffe600",
+        "log_bg": "#ffffff",
+        "log_fg": "#000000",
         "read_aloud_highlight": "#fff176",
         "header_fg": "#000000",
         "label_fg": "#000000",
         "button_bg": "#ffffff",
         "button_fg": "#000000",
         "button_active_bg": "#dbeafe",
+        "error_fg": "#9b0000",
+        "error_bg": "#ffffff",
         "notebook_tab_bg": "#ffffff",
         "notebook_tab_fg": "#000000",
         "notebook_tab_selected_bg": "#0037a6",
-        "notebook_tab_selected_fg": "#000000",
+        "notebook_tab_selected_fg": "#ffffff",
     },
 }
 
 CURRENT_THEME = "light"
+SURFACE_BG = THEMES["light"]["surface_bg"]
+CARD_BG = THEMES["light"]["card_bg"]
+ACCENT = THEMES["light"]["accent"]
+ACCENT_ACTIVE = THEMES["light"]["accent_active"]
+MUTED_TEXT = THEMES["light"]["muted_text"]
+TEXT_BG = THEMES["light"]["text_bg"]
+TEXT_BORDER = THEMES["light"]["text_border"]
+READ_ALOUD_HIGHLIGHT = THEMES["light"]["read_aloud_highlight"]
 
 
 def resolve_theme(theme_name: str) -> str:
@@ -609,62 +600,260 @@ def apply_theme(theme_key: str, root: Tk | None = None) -> None:
     READ_ALOUD_HIGHLIGHT = colors["read_aloud_highlight"]
     CURRENT_THEME = theme_key
 
-    style = ttk.Style()
-    style.configure("TFrame", background=SURFACE_BG)
-    style.configure("HeaderPanel.TFrame", background=CARD_BG)
-    style.configure("Toolbar.TFrame", background=SURFACE_BG)
-    style.configure("Sidebar.TFrame", background=CARD_BG)
-    style.configure("TLabel", background=SURFACE_BG, foreground=colors["label_fg"])
-    style.configure("Header.TLabel", background=CARD_BG, foreground=colors["header_fg"], font=(FONT_BODY, 20, "bold"))
-    style.configure("HeroIcon.TLabel", background=CARD_BG, foreground=ACCENT, font=(FONT_BODY, 22))
-    style.configure("Subtle.TLabel", background=CARD_BG, foreground=MUTED_TEXT, font=(FONT_BODY, 10))
-    style.configure("Hint.TLabel", background=SURFACE_BG, foreground=MUTED_TEXT, font=(FONT_BODY, 9))
+    style = ttk.Style(root)
+    if root is not None:
+        _install_themed_elements(style, theme_key, root)
+    _configure_ttk_styles(style, colors)
+    if root is not None:
+        _set_classic_widget_defaults(root, colors)
+        root.configure(bg=SURFACE_BG)
+        retheme_widgets(root)
+        root.update_idletasks()
+
+
+def _install_themed_elements(style: ttk.Style, theme_key: str, root: Tk) -> None:
+    """Replace the bevelled checkbox, dropdown arrow, slider and scrollbar parts."""
+    colors = THEMES[theme_key]
+    check, arrow, knob = (f"{theme_key}.{part}" for part in ("Check.indicator", "Combobox.downarrow", "Scale.slider"))
+    if check not in style.element_names():
+        size = make_playback_icon(root, "check_off").width()
+        images = {
+            "off": make_playback_icon(root, "check_off", colors["field_border"]),
+            "off_disabled": make_playback_icon(root, "check_off", colors["disabled_fg"]),
+            "on": PhotoImage(master=root, data=icon_png("check_on", colors["accent_fill"], size, colors["on_accent"])),
+            "on_disabled": PhotoImage(
+                master=root, data=icon_png("check_on", colors["disabled_fg"], size, colors["surface_bg"])
+            ),
+            "arrow": make_playback_icon(root, "chevron_down", colors["label_fg"]),
+            "arrow_disabled": make_playback_icon(root, "chevron_down", colors["disabled_fg"]),
+            "knob": make_playback_icon(root, "knob", colors["accent"]),
+            "knob_disabled": make_playback_icon(root, "knob", colors["disabled_fg"]),
+        }
+        # Tk images vanish when Python forgets them, so they live as long as the window.
+        root.__dict__.setdefault("_theme_images", {})[theme_key] = images
+        style.element_create(
+            check, "image", images["off"],
+            ("disabled", "selected", images["on_disabled"]),
+            ("disabled", images["off_disabled"]),
+            ("selected", images["on"]),
+            width=size + 6, sticky="w",
+        )
+        style.element_create(
+            arrow, "image", images["arrow"], ("disabled", images["arrow_disabled"]), width=size, sticky=""
+        )
+        style.element_create(knob, "image", images["knob"], ("disabled", images["knob_disabled"]), sticky="")
+    style.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
+        (check, {"side": "left", "sticky": ""}),
+        ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [("Checkbutton.label", {"sticky": "nswe"})]}),
+    ]})])
+    # clam's own Combobox.field leaves the right edge open for its arrow button.
+    style.layout("TCombobox", [("Entry.field", {"sticky": "nswe", "children": [
+        ("Combobox.padding", {"expand": "1", "sticky": "nswe", "children": [
+            (arrow, {"side": "right", "sticky": ""}),
+            ("Combobox.textarea", {"sticky": "nswe"}),
+        ]}),
+    ]})])
+    style.layout("Horizontal.TScale", [("Horizontal.Scale.trough", {"sticky": "we", "children": [
+        (knob, {"side": "left", "sticky": ""}),
+    ]})])
+    for orient, sticky in (("Vertical", "ns"), ("Horizontal", "we")):
+        style.layout(f"{orient}.TScrollbar", [(f"{orient}.Scrollbar.trough", {"sticky": sticky, "children": [
+            (f"{orient}.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"}),
+        ]})])
+
+
+def _configure_ttk_styles(style: ttk.Style, colors: dict[str, str]) -> None:
+    surface, label, border = colors["surface_bg"], colors["label_fg"], colors["field_border"]
+    accent, disabled = colors["accent"], colors["disabled_fg"]
+    # Flat look: clam draws its bevel from lightcolor/darkcolor.
     style.configure(
-        "TLabelframe",
-        background=CARD_BG,
-        bordercolor=TEXT_BORDER,
-        relief="solid",
-        borderwidth=1,
+        ".", background=surface, foreground=label, font=(FONT_BODY, 10), bordercolor=colors["text_border"],
+        lightcolor=surface, darkcolor=surface, troughcolor=colors["text_border"], focuscolor=accent,
+        selectbackground=colors["select_bg"], selectforeground=label, insertcolor=accent,
     )
-    style.configure("TLabelframe.Label", background=CARD_BG, foreground=colors["label_fg"], font=(FONT_BODY, 10, "bold"))
+    style.map(".", foreground=[("disabled", disabled)])
+
+    for name in ("TFrame", "Toolbar.TFrame", "Sidebar.TFrame", "TLabel", "TCheckbutton"):
+        style.configure(name, background=surface)
+    style.configure("Header.TLabel", foreground=colors["header_fg"], font=(FONT_BODY, 14, "bold"))
+    style.configure("Title.TLabel", foreground=colors["header_fg"], font=(FONT_BODY, 14, "bold"))
+    style.configure("Field.TLabel", foreground=colors["muted_text"], font=(FONT_BODY, 9))
+    style.configure("Hint.TLabel", foreground=colors["muted_text"], font=(FONT_BODY, 9))
+    style.configure("Placeholder.TLabel", background=colors["text_bg"], foreground=colors["muted_text"])
+    style.configure("ValidationError.TLabel", foreground=colors["error_fg"], font=(FONT_BODY, 9))
     style.configure(
+        "Tooltip.TLabel", background=colors["label_fg"], foreground=colors["surface_bg"], font=(FONT_BODY, 9)
+    )
+    style.configure("TLabelframe", background=surface, bordercolor=colors["text_border"], relief="solid")
+    style.configure("TLabelframe.Label", background=surface, foreground=label, font=(FONT_BODY, 10, "bold"))
+    style.configure("TSeparator", background=colors["text_border"])
+    style.map("TCheckbutton", background=[("active", surface)])
+
+    button = colors["button_bg"]
+    style.configure(
+        "TButton", padding=(12, 6), background=button, foreground=colors["button_fg"], bordercolor=border,
+        lightcolor=button, darkcolor=button, anchor="center", width=-8,
+    )
+    hover = [("disabled", surface), ("pressed", colors["text_border"]), ("active", colors["button_active_bg"])]
+    ring = [("focus", accent)]
+    style.map(
         "TButton",
-        padding=(12, 8),
-        font=(FONT_BODY, 9, "bold"),
-        background=colors["button_bg"],
-        foreground=colors["button_fg"],
-        bordercolor=TEXT_BORDER,
-        focusthickness=0,
+        background=hover,
+        lightcolor=ring + hover,
+        darkcolor=ring + hover,
+        bordercolor=[("disabled", colors["text_border"]), ("focus", accent)],
+        foreground=[("disabled", disabled)],
     )
-    style.map("TButton", background=[("active", colors["button_active_bg"])], bordercolor=[("active", ACCENT)])
+    style.configure("Icon.TButton", padding=(7, 6), width=0)
+    fill, fill_active, on_accent = colors["accent_fill"], colors["accent_active"], colors["on_accent"]
     style.configure(
-        "Accent.TButton",
-        background=ACCENT,
-        foreground="#ffffff" if theme_key != "high_contrast" else "#000000",
-        bordercolor=ACCENT,
+        "Accent.TButton", background=fill, foreground=on_accent, bordercolor=fill, lightcolor=fill, darkcolor=fill,
+        font=(FONT_BODY, 10, "bold"),
     )
+    accent_hover = [("disabled", surface), ("active", fill_active)]
     style.map(
         "Accent.TButton",
-        background=[("active", ACCENT_ACTIVE)],
-        bordercolor=[("active", ACCENT_ACTIVE)],
-        foreground=[("active", "#ffffff" if theme_key != "high_contrast" else "#000000")],
+        background=accent_hover,
+        # The focus ring sits inside the filled button, so it uses the text colour.
+        lightcolor=[("focus", on_accent)] + accent_hover,
+        darkcolor=[("focus", on_accent)] + accent_hover,
+        bordercolor=[("disabled", colors["text_border"]), ("active", fill_active)],
+        foreground=[("disabled", disabled)],
     )
-    style.configure("TEntry", fieldbackground=CARD_BG, bordercolor=TEXT_BORDER, padding=6)
-    style.configure("Invalid.TEntry", fieldbackground="#fff1f2", bordercolor="#dc2626", padding=6)
-    style.configure("ValidationError.TLabel", background=SURFACE_BG, foreground="#b91c1c", font=(FONT_BODY, 9))
-    style.configure("TCombobox", fieldbackground=CARD_BG, bordercolor=TEXT_BORDER, padding=6)
-    style.configure("TMenubutton", padding=(10, 7), background=colors["button_bg"], foreground=colors["button_fg"])
-    style.configure("TCheckbutton", background=SURFACE_BG, foreground=colors["label_fg"])
-    style.configure("Treeview", background=CARD_BG, fieldbackground=CARD_BG, foreground=colors["label_fg"])
-    style.configure("Treeview.Heading", background=colors["button_active_bg"], foreground=colors["label_fg"])
-    style.configure("TSeparator", background=TEXT_BORDER)
-    style.configure("TNotebook", background=SURFACE_BG, bordercolor=TEXT_BORDER)
-    style.configure("TNotebook.Tab", background=colors["notebook_tab_bg"], foreground=colors["notebook_tab_fg"], bordercolor=TEXT_BORDER, padding=(12, 8))
-    style.map("TNotebook.Tab", background=[("selected", colors["notebook_tab_selected_bg"])], foreground=[("selected", colors["notebook_tab_selected_fg"])])
 
-    if root is not None:
-        root.configure(bg=SURFACE_BG)
-        root.update_idletasks()
+    field = colors["card_bg"]
+    for name in ("TEntry", "TCombobox", "TSpinbox"):
+        style.configure(
+            name, fieldbackground=field, foreground=label, bordercolor=border, lightcolor=field, darkcolor=field,
+            insertcolor=accent, padding=6,
+        )
+        style.map(
+            name,
+            fieldbackground=[("disabled", surface), ("readonly", field)],
+            foreground=[("disabled", disabled)],
+            bordercolor=[("disabled", colors["text_border"]), ("focus", accent)],
+            lightcolor=[("focus", accent), ("disabled", surface)],
+            darkcolor=[("focus", accent), ("disabled", surface)],
+        )
+    # A readonly dropdown would otherwise look like selected text after each choice.
+    style.map(
+        "TCombobox",
+        selectbackground=[("readonly", field)],
+        selectforeground=[("disabled", disabled), ("readonly", label)],
+    )
+    style.configure("Invalid.TEntry", fieldbackground=colors["error_bg"], bordercolor=colors["error_fg"])
+    style.map("Invalid.TEntry", bordercolor=[("focus", colors["error_fg"])], lightcolor=[("focus", colors["error_fg"])])
+
+    style.configure(
+        "Treeview", background=field, fieldbackground=field, foreground=label, bordercolor=colors["text_border"],
+        lightcolor=field, darkcolor=field, rowheight=28,
+    )
+    style.map(
+        "Treeview", background=[("selected", fill)], foreground=[("disabled", disabled), ("selected", on_accent)]
+    )
+    style.configure(
+        "Treeview.Heading", background=surface, foreground=colors["muted_text"], relief="flat", padding=(8, 6),
+        font=(FONT_BODY, 9, "bold"), lightcolor=surface, darkcolor=surface, bordercolor=colors["text_border"],
+    )
+    style.map("Treeview.Heading", background=[("active", colors["button_active_bg"])])
+
+    style.configure("TNotebook", background=surface, bordercolor=colors["text_border"], tabmargins=(0, 0, 0, 0))
+    tab, tab_selected = colors["notebook_tab_bg"], colors["notebook_tab_selected_bg"]
+    style.configure(
+        "TNotebook.Tab", background=tab, foreground=colors["notebook_tab_fg"], padding=(14, 8),
+        bordercolor=colors["text_border"], lightcolor=tab, darkcolor=tab,
+    )
+    style.map(
+        "TNotebook.Tab",
+        background=[("selected", tab_selected)],
+        lightcolor=[("selected", tab_selected)],
+        foreground=[("selected", colors["notebook_tab_selected_fg"])],
+        expand=[("selected", (0, 0, 0, 0))],
+        padding=[("selected", (14, 8))],
+    )
+
+    style.configure(
+        "TProgressbar", background=colors["accent"], troughcolor=colors["text_border"], thickness=8,
+        bordercolor=colors["text_border"], lightcolor=colors["accent"], darkcolor=colors["accent"],
+    )
+    style.configure("TScale", background=surface, troughcolor=colors["text_border"], bordercolor=surface)
+    for orient in ("Vertical", "Horizontal"):
+        style.configure(
+            f"{orient}.TScrollbar", background=border, troughcolor=surface, bordercolor=surface, lightcolor=border,
+            darkcolor=border, gripcount=0, width=10, arrowsize=10,
+        )
+        style.map(
+            f"{orient}.TScrollbar",
+            background=[("disabled", surface), ("active", accent)],
+            lightcolor=[("disabled", surface), ("active", accent)],
+            darkcolor=[("disabled", surface), ("active", accent)],
+        )
+
+
+def _menu_options(colors: dict[str, str]) -> dict[str, object]:
+    return {
+        "background": colors["card_bg"], "foreground": colors["label_fg"],
+        "activebackground": colors["accent_fill"], "activeforeground": colors["on_accent"],
+        "disabledforeground": colors["disabled_fg"], "selectcolor": colors["accent"],
+        "relief": "flat", "borderwidth": 1, "activeborderwidth": 0,
+    }
+
+
+def _text_options(colors: dict[str, str]) -> dict[str, object]:
+    return {
+        "background": colors["text_bg"], "foreground": colors["label_fg"], "insertbackground": colors["accent"],
+        "selectbackground": colors["select_bg"], "selectforeground": colors["label_fg"],
+        "highlightbackground": colors["field_border"], "highlightcolor": colors["accent"],
+        "highlightthickness": 1, "relief": "flat", "borderwidth": 0,
+    }
+
+
+def _listbox_options(colors: dict[str, str]) -> dict[str, object]:
+    return {
+        "background": colors["card_bg"], "foreground": colors["label_fg"],
+        "selectbackground": colors["accent_fill"], "selectforeground": colors["on_accent"],
+    }
+
+
+def _set_classic_widget_defaults(root: Tk, colors: dict[str, str]) -> None:
+    """Theme non-ttk widgets created later: windows, menus, text boxes, dropdown lists."""
+    root.option_add("*Toplevel.background", colors["surface_bg"])
+    for pattern, options in (
+        ("*Menu", _menu_options(colors)),
+        ("*Text", _text_options(colors)),
+        ("*TCombobox*Listbox", _listbox_options(colors)),
+    ):
+        names = {
+            "activebackground": "activeBackground", "activeforeground": "activeForeground",
+            "disabledforeground": "disabledForeground", "selectcolor": "selectColor", "borderwidth": "borderWidth",
+            "activeborderwidth": "activeBorderWidth", "insertbackground": "insertBackground",
+            "selectbackground": "selectBackground", "selectforeground": "selectForeground",
+            "highlightbackground": "highlightBackground", "highlightcolor": "highlightColor",
+            "highlightthickness": "highlightThickness",
+        }
+        for name, value in options.items():
+            root.option_add(f"{pattern}.{names.get(name, name)}", value)
+
+
+def retheme_widgets(widget) -> None:
+    """Recolour existing non-ttk widgets and themed icons below ``widget`` after a theme change."""
+    colors = THEMES[CURRENT_THEME]
+    for child in widget.winfo_children():
+        kind = child.winfo_class()
+        if kind == "Toplevel":
+            child.configure(background=colors["surface_bg"])
+        elif kind == "Menu":
+            child.configure(**_menu_options(colors))
+        elif kind == "Text":
+            child.configure(**_text_options(colors))
+        elif kind == "TCombobox":
+            popdown = child.tk.call("ttk::combobox::PopdownWindow", child)
+            for name, value in _listbox_options(colors).items():
+                child.tk.call(f"{popdown}.f.l", "configure", f"-{name}", value)
+        if hasattr(child, "_themed_icon"):
+            icon, on_accent = child._themed_icon
+            set_button_icon(child, icon, on_accent=on_accent)
+        retheme_widgets(child)
 
 
 def sentence_split(text: str) -> list[str]:
@@ -844,6 +1033,15 @@ def chunk_text_with_offsets(
             chunks.append(TextChunk(text=chunk_text_value, start=chunk_start, end=chunk_end))
         chunk_start_index = chunk_end_index + 1
     return chunks
+
+
+def describe_text_length(words: int, speed: float) -> str:
+    """Word count and a rough listening time at about 150 spoken words a minute."""
+    if words == 0:
+        return ""
+    minutes = words / (150 * max(speed, 0.1))
+    length = "under a minute" if minutes < 1 else f"about {round(minutes)} min"
+    return f"{words:,} word{'' if words == 1 else 's'} · {length} of audio"
 
 
 def unique_output_path(path: Path, taken: Collection[Path] = ()) -> Path:
@@ -1675,6 +1873,7 @@ DEFAULT_UI_SETTINGS: dict[str, object] = {
     "theme": "light",
     "sidebar_collapsed": False,
     "toolbar_compact": False,
+    "log_visible": False,
     "font_size": 11,
 }
 
@@ -4837,7 +5036,7 @@ class App:
             width_fraction=0.96,
             height_fraction=0.95,
             min_width=900,
-            min_height=650,
+            min_height=680,
         )
 
         self.log_queue: queue.Queue[str] = queue.Queue()
@@ -4877,8 +5076,7 @@ class App:
         self.speaker_name = StringVar(value=DEFAULT_SPEAKER)
         self.pocket_voice = StringVar(value=pocket_default_voice("hu"))
         self.speaker_wav = StringVar()
-        configured_output = self.settings.get("paths", {}).get("output_folder") or str(get_default_music_folder())
-        self.output_file = StringVar(value=str((Path(configured_output) / "speech.mp3").resolve()))
+        self.output_file = StringVar(value=str(self._default_output_path()))
         self.status = StringVar(value="Ready")
         self.playback_toggle_label = StringVar(value="Pause")
         self.read_translations = BooleanVar(value=True)
@@ -4898,11 +5096,14 @@ class App:
 
         # Sidebar state
         self.sidebar_collapsed = BooleanVar(value=self.settings.get("ui", {}).get("sidebar_collapsed", False))
+        self.log_visible = BooleanVar(value=bool(self.settings.get("ui", {}).get("log_visible", False)))
+        self.text_stats = StringVar(value="")
+        self.settings_dialog: SettingsDialog | None = None
 
         # Apply theme from settings
         theme_name = self.settings.get("ui", {}).get("theme", "light")
-        resolved_theme = resolve_theme(theme_name)
-        apply_theme(resolved_theme, self.root)
+        ttk.Style(self.root).theme_use("clam")
+        apply_theme(resolve_theme(theme_name), self.root)
 
         self._build_ui()
         self.language_display.trace_add("write", self._on_language_display_changed)
@@ -4911,6 +5112,7 @@ class App:
         self.speaker_wav.trace_add("write", self.on_voice_settings_changed)
         self.on_voice_settings_changed()
         self._bind_shortcuts()
+        self.root.protocol("WM_DELETE_WINDOW", self._confirm_exit)
         self.root.after(150, self.flush_logs)
 
     def _on_language_display_changed(self, *_args) -> None:
@@ -4983,8 +5185,10 @@ class App:
         self.enqueue_log("Install command copied to clipboard.")
 
     def _retry_after_missing_dep(self, package: str) -> None:
-        """Override in subclass or call appropriate retry logic."""
-        pass
+        """Try the generation again; a package installed meanwhile is picked up on import."""
+        importlib.invalidate_caches()
+        self.enqueue_log(f"Trying again with {package}…")
+        self.start_generation()
 
     def _show_missing_piper_voice(self, voice_code: str) -> None:
         """Show dialog for missing Piper voice with 'Open Voice Wizard' button."""
@@ -5005,468 +5209,421 @@ class App:
         ttk.Button(btns, text="Open Voice Wizard", style="Accent.TButton", command=lambda: (dialog.destroy(), self.open_voice_wizard())).pack(side="right")
         ttk.Button(btns, text="Dismiss", command=dialog.destroy).pack(side="right", padx=(0, 8))
 
-    def _configure_styles(self) -> None:  # pragma: no cover
-        style = ttk.Style()
-        if "clam" in style.theme_names():
-            style.theme_use("clam")
-        apply_theme(CURRENT_THEME, self.root)
-
     def _rebuild_styles(self) -> None:
-        """Refresh widgets that ttk cannot recolor through a style alone."""
+        """Refresh what a ttk style cannot recolour: text tags and the log colours."""
         if hasattr(self, "text"):
-            self.text.configure(
-                bg=TEXT_BG,
-                fg=(MUTED_TEXT if getattr(self, "_text_placeholder_visible", False) else THEMES[CURRENT_THEME]["label_fg"]),
-                insertbackground=ACCENT,
-                highlightbackground=TEXT_BORDER,
-                highlightcolor=ACCENT,
-            )
             self.text.tag_configure(READ_ALOUD_LINE_TAG, background=READ_ALOUD_HIGHLIGHT)
         if hasattr(self, "log"):
-            self.log.configure(
-                bg=THEMES[CURRENT_THEME]["log_bg"],
-                fg=THEMES[CURRENT_THEME]["log_fg"],
-                insertbackground=ACCENT,
-            )
-        self._create_toolbar_icons()
+            colors = THEMES[CURRENT_THEME]
+            self.log.configure(bg=colors["log_bg"], fg=colors["log_fg"], highlightbackground=TEXT_BORDER)
         self.root.update_idletasks()
 
-    def _create_toolbar_icons(self) -> None:
-        """Recreate toolbar icons with current ACCENT color."""
-        compact = bool(self.settings.get("ui", {}).get("toolbar_compact", False))
-        self.toolbar_icons = {
-            "load": make_playback_icon(self.root, "load"),
-            "generate": make_playback_icon(self.root, "generate"),
-            "read": make_playback_icon(self.root, "resume"),
-        }
-        self.playback_icons = {
-            "pause": make_playback_icon(self.root, "pause"),
-            "resume": make_playback_icon(self.root, "resume"),
-            "stop": make_playback_icon(self.root, "stop"),
-        }
-        # Update button images if they exist
-        if hasattr(self, "load_button") and compact:
-            self.load_button.configure(image=self.toolbar_icons["load"])
-        if hasattr(self, "generate_button") and compact:
-            self.generate_button.configure(image=self.toolbar_icons["generate"])
-        if hasattr(self, "read_button") and compact:
-            self.read_button.configure(image=self.toolbar_icons["read"])
-        if hasattr(self, "pause_playback_button"):
-            self.pause_playback_button.configure(image=self.playback_icons["pause"])
-        if hasattr(self, "resume_playback_button"):
-            self.resume_playback_button.configure(image=self.playback_icons["resume"])
-        if hasattr(self, "stop_playback_button"):
-            self.stop_playback_button.configure(image=self.playback_icons["stop"])
-        if hasattr(self, "sidebar_toggle_btn"):
-            self.sidebar_toggle_btn.configure(image=make_playback_icon(self.root, "options"))
+    def _shortcut_actions(self) -> list[tuple[str, str, str, Callable[[], None]]]:
+        """(event, shown keys, description, action) — one list for bindings, menus and help."""
+        return [
+            ("<Control-n>", "Ctrl+N", "New text", self.new_document),
+            ("<Control-o>", "Ctrl+O", "Open text file", self.load_text_file),
+            ("<Control-s>", "Ctrl+S", "Save audio as", self.save_audio_as),
+            ("<Control-comma>", "Ctrl+,", "Settings", self.open_settings),
+            ("<Control-l>", "Ctrl+L", "Show or hide the log", self._toggle_log),
+            ("<Control-q>", "Ctrl+Q", "Exit", self._confirm_exit),
+            ("<F1>", "F1", "Keyboard shortcuts", self.show_shortcuts),
+            ("<F5>", "F5", "Generate audio", self.start_generation),
+            ("<F6>", "F6", "Read aloud from the cursor or selection", self.start_read_aloud),
+            ("<F7>", "F7", "Pause or resume reading", self.toggle_playback_pause),
+            ("<F9>", "F9", "Show or hide the options panel", self._toggle_sidebar),
+            ("<Escape>", "Esc", "Stop reading", self.stop_playback),
+        ]
 
     def _bind_shortcuts(self) -> None:
-        """Bind keyboard shortcuts."""
-        self.root.bind_all("<Control-n>", lambda e: self.new_document())
-        self.root.bind_all("<Control-o>", lambda e: self.load_text_file())
-        self.root.bind_all("<Control-s>", lambda e: self.save_audio_as())
-        self.root.bind_all("<Control-q>", lambda e: self.root.quit())
-        self.root.bind_all("<Control-comma>", lambda e: self.open_settings())
-        self.root.bind_all("<F5>", lambda e: self.start_generation())
-        self.root.bind_all("<F6>", lambda e: self.start_read_aloud())
-        self.root.bind_all("<Escape>", lambda e: self.stop_playback())
-        self.root.bind_all("<F1>", lambda e: self.show_about())
-
-        # Space: play/pause ONLY when text area does NOT have focus
-        def on_space(event):
-            if self.root.focus_get() is not self.text:
-                self.toggle_playback_pause()
+        """Bind shortcuts to the main window only, so dialogs keep their own keys."""
+        for event, _keys, _description, action in self._shortcut_actions():
+            def run(_event, action=action) -> str:
+                action()
                 return "break"
-        self.root.bind_all("<space>", on_space)
 
-    def _build_ui(self) -> None:  # pragma: no cover
-        self._configure_styles()
+            self.root.bind(event, run)
+            # The editor's class bindings run before the window's: Ctrl+O would first
+            # insert a line. Binding on the editor itself, with "break", prevents that.
+            self.text.bind(event, run)
+
+    def _accelerator(self, description: str) -> str:
+        return next(keys for _event, keys, text, _action in self._shortcut_actions() if text == description)
+
+    def show_shortcuts(self) -> None:
+        lines = "\n".join(f"{keys}\t{text}" for _event, keys, text, _action in self._shortcut_actions())
+        show_info(self.root, "Keyboard shortcuts", lines)
+
+    def _build_ui(self) -> None:
+        self._build_menu_bar()
         main = ttk.Frame(self.root)
         main.pack(fill="both", expand=True)
         main.columnconfigure(0, weight=1)
         main.rowconfigure(2, weight=1)
 
-        # Row 0: Toolbar
         self.toolbar = self._build_toolbar(main)
         self.toolbar.grid(row=0, column=0, columnspan=2, sticky="ew")
+        ttk.Separator(main, orient="horizontal").grid(row=1, column=0, columnspan=2, sticky="ew")
 
-        # Row 1: Separator
-        ttk.Separator(main, orient="horizontal").grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 4))
-
-        # Row 2: Text area (left) + Sidebar (right)
         self.text_area_frame = ttk.Frame(main)
         self.text_area_frame.grid(row=2, column=0, sticky="nsew")
         self.text_area_frame.columnconfigure(0, weight=1)
         self.text_area_frame.rowconfigure(0, weight=1)
+        self.sidebar_frame = ttk.Frame(main, style="Sidebar.TFrame")
+        # The panel also spans the log's row, so opening the log never hides options.
+        self.sidebar_frame.grid(row=2, column=1, rowspan=2, sticky="ns")
 
-        self.sidebar_frame = ttk.Frame(main, style="Sidebar.TFrame", width=320)
-        self.sidebar_frame.grid(row=2, column=1, sticky="ns")
-        self.sidebar_frame.grid_propagate(False)
-        self.sidebar_frame.columnconfigure(0, weight=1)
-
-        # Build sidebar content (Options)
-        self._build_sidebar()
-
-        # Text area
+        # The editor comes first so Tab moves from text to options.
         self._build_text_area()
-
-        # Row 3: Status/Log panel
-        log_frame = ttk.LabelFrame(main, text="Status", padding=10)
-        log_frame.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        log_frame.columnconfigure(0, weight=1)
-        ttk.Label(log_frame, textvariable=self.status).grid(row=0, column=0, sticky="w")
-        self.log = Text(
-            log_frame,
-            height=10,
-            wrap="word",
-            font=(FONT_MONO, 10),
-            bg=THEMES[CURRENT_THEME]["log_bg"],
-            fg=THEMES[CURRENT_THEME]["log_fg"],
-            relief="flat",
-            insertbackground=ACCENT,
-        )
-        self.log.grid(row=1, column=0, sticky="ew", pady=(8, 0))
-        self.log.configure(state="disabled")
-
-        # Log actions row
-        log_actions = ttk.Frame(log_frame)
-        log_actions.grid(row=2, column=0, sticky="ew", pady=(8, 0))
-        ttk.Button(log_actions, text="Export Log…", command=self.export_log).pack(side="left")
-        ttk.Button(log_actions, text="Clear", command=self._clear_log).pack(side="left", padx=(8, 0))
-
-        # Apply initial sidebar state
+        self._build_sidebar()
+        self._build_status_bar(main)
         if self.sidebar_collapsed.get():
-            self._collapse_sidebar()
-        else:
-            self._expand_sidebar()
+            self.sidebar_frame.grid_remove()
+        self._rebuild_styles()
 
-    def _build_toolbar(self, parent) -> ttk.Frame:
-        toolbar = ttk.Frame(parent, style="Toolbar.TFrame", padding=(8, 6))
-        toolbar.columnconfigure(1, weight=1)  # spacer
+    def _build_menu_bar(self) -> None:
+        """Native menus: reachable with Alt, and out of the way of the main actions."""
+        bar = Menu(self.root, tearoff=0)
 
-        # File menubutton (Start Menu)
-        file_menu = Menu(toolbar, tearoff=0)
-        file_menu.add_command(label="New\t\tCtrl+N", command=self.new_document)
-        file_menu.add_command(label="Open Text…\tCtrl+O", command=self.load_text_file)
-        file_menu.add_command(label="Save Audio As…\tCtrl+S", command=self.save_audio_as)
+        file_menu = Menu(bar, tearoff=0)
+        file_menu.add_command(label="New", accelerator=self._accelerator("New text"), command=self.new_document)
+        file_menu.add_command(
+            label="Open text…", accelerator=self._accelerator("Open text file"), command=self.load_text_file
+        )
+        file_menu.add_command(
+            label="Save audio as…", accelerator=self._accelerator("Save audio as"), command=self.save_audio_as
+        )
         file_menu.add_separator()
-        file_menu.add_command(label="Export Log…", command=self.export_log)
+        file_menu.add_command(label="Settings…", accelerator=self._accelerator("Settings"), command=self.open_settings)
         file_menu.add_separator()
-        file_menu.add_command(label="Settings…\tCtrl+,", command=self.open_settings)
-        file_menu.add_separator()
-        file_menu.add_command(label="Voice Wizard…", command=self.open_voice_wizard)
-        if language_practice_module_exists():
-            file_menu.add_command(label="Language Learning…", command=self.open_language_learning)
-        file_menu.add_command(label="Document Converter…", command=self.open_document_wizard)
-        file_menu.add_command(label="Dub Audio/Video…", command=self.open_dubbing_wizard)
-        file_menu.add_separator()
-        file_menu.add_command(label="Exit\t\tCtrl+Q", command=self._confirm_exit)
-        file_mb = ttk.Menubutton(toolbar, text="File", menu=file_menu, direction="below")
-        file_mb.grid(row=0, column=0, padx=(0, 8))
+        file_menu.add_command(label="Exit", accelerator=self._accelerator("Exit"), command=self._confirm_exit)
 
-        # Home actions
-        home_frame = ttk.Frame(toolbar)
-        home_frame.grid(row=0, column=1, sticky="w")
-        compact = bool(self.settings.get("ui", {}).get("toolbar_compact", False))
-        self.toolbar_icons = {
-            "load": make_playback_icon(self.root, "load"),
-            "generate": make_playback_icon(self.root, "generate"),
-            "read": make_playback_icon(self.root, "resume"),
-        }
-        self.load_button = ttk.Button(
-            home_frame,
-            text="" if compact else "Load text",
-            image=self.toolbar_icons["load"] if compact else "",
-            command=self.load_text_file,
-        )
-        self.load_button.pack(side="left", padx=2)
-        self.generate_button = ttk.Button(
-            home_frame,
-            text="" if compact else "Generate audio",
-            image=self.toolbar_icons["generate"] if compact else "",
-            style="Accent.TButton",
-            command=self._generate_or_cancel,
-        )
-        self.generate_button.pack(side="left", padx=2)
-        self.read_button = ttk.Button(
-            home_frame,
-            text="" if compact else "Read aloud",
-            image=self.toolbar_icons["read"] if compact else "",
-            command=self.start_read_aloud,
-        )
-        self.read_button.pack(side="left", padx=2)
-        if compact:
-            add_tooltip(self.load_button, "Load text")
-            add_tooltip(self.generate_button, "Generate audio")
-            add_tooltip(self.read_button, "Read aloud")
-        self.playback_icons = {
-            "pause": make_playback_icon(self.root, "pause"),
-            "resume": make_playback_icon(self.root, "resume"),
-            "stop": make_playback_icon(self.root, "stop"),
-        }
-        self.pause_playback_button = ttk.Button(
-            home_frame,
-            image=self.playback_icons["pause"],
-            command=self.pause_playback,
-            state="disabled",
-            width=3,
-        )
-        self.pause_playback_button.pack(side="left", padx=2)
-        add_tooltip(self.pause_playback_button, "Pause read aloud")
-        self.resume_playback_button = ttk.Button(
-            home_frame,
-            image=self.playback_icons["resume"],
-            command=self.resume_playback,
-            state="disabled",
-            width=3,
-        )
-        self.resume_playback_button.pack(side="left", padx=2)
-        add_tooltip(self.resume_playback_button, "Resume read aloud")
-        self.stop_playback_button = ttk.Button(
-            home_frame,
-            image=self.playback_icons["stop"],
-            command=self.stop_playback,
-            state="disabled",
-            width=3,
-        )
-        self.stop_playback_button.pack(side="left", padx=2)
-        add_tooltip(self.stop_playback_button, "Stop read aloud")
+        edit_menu = Menu(bar, tearoff=0)
+        for label, keys, event in (
+            ("Undo", "Ctrl+Z", "<<Undo>>"),
+            ("Redo", "Ctrl+Shift+Z", "<<Redo>>"),
+            (None, None, None),
+            ("Cut", "Ctrl+X", "<<Cut>>"),
+            ("Copy", "Ctrl+C", "<<Copy>>"),
+            ("Paste", "Ctrl+V", "<<Paste>>"),
+            ("Select all", "Ctrl+A", "<<SelectAll>>"),
+        ):
+            if label is None:
+                edit_menu.add_separator()
+            else:
+                edit_menu.add_command(
+                    label=label, accelerator=keys, command=lambda event=event: self.text.event_generate(event)
+                )
 
-        # Voice menubutton
-        self.voice_menu = Menu(toolbar, tearoff=0)
+        view_menu = Menu(bar, tearoff=0)
+        self.options_shown = BooleanVar(value=not self.sidebar_collapsed.get())
+        view_menu.add_checkbutton(
+            label="Options panel", variable=self.options_shown, command=self._toggle_sidebar,
+            accelerator=self._accelerator("Show or hide the options panel"),
+        )
+        view_menu.add_checkbutton(
+            label="Log", variable=self.log_visible, command=self._apply_log_visibility,
+            accelerator=self._accelerator("Show or hide the log"),
+        )
+        view_menu.add_separator()
+        view_menu.add_command(label="Export log…", command=self.export_log)
+        view_menu.add_command(label="Clear log", command=self._clear_log)
+
+        self.voice_menu = Menu(bar, tearoff=0)
         self.engine_submenu = Menu(self.voice_menu, tearoff=0)
         self._rebuild_engine_submenu()
         self.voice_menu.add_cascade(label="Engine", menu=self.engine_submenu)
-        self.voice_menu.add_separator()
-        self.voice_menu.add_command(label="Voice Wizard…", command=self.open_voice_wizard)
-        voice_mb = ttk.Menubutton(toolbar, text="Voice", menu=self.voice_menu, direction="below")
-        voice_mb.grid(row=0, column=2, padx=(8, 4))
+        self.voice_menu.add_command(label="Get more voices…", command=self.open_voice_wizard)
 
-        # Tools menubutton
-        tools_menu = Menu(toolbar, tearoff=0)
-        if language_practice_module_exists():
-            tools_menu.add_command(label="Language Learning…", command=self.open_language_learning)
-            tools_menu.add_command(label="Export Language Pairs…", command=self.export_language_pairs)
-        tools_menu.add_command(label="Document Converter…", command=self.open_document_wizard)
-        tools_menu.add_command(label="Dubbing Studio…", command=self.open_dubbing_wizard)
-        tools_mb = ttk.Menubutton(toolbar, text="Tools", menu=tools_menu, direction="below")
-        tools_mb.grid(row=0, column=3, padx=4)
+        tools_menu = Menu(bar, tearoff=0)
+        tools_menu.add_command(label="Convert documents to audio…", command=self.open_document_wizard)
+        tools_menu.add_command(label="Dub audio or video…", command=self.open_dubbing_wizard)
+        tools_menu.add_separator()
+        # Always listed: the window explains how to set the feature up when it is missing.
+        tools_menu.add_command(label="Language learning…", command=self.open_language_learning)
+        tools_menu.add_command(label="Export language pairs…", command=self.export_language_pairs)
 
-        # Help menubutton
-        help_menu = Menu(toolbar, tearoff=0)
-        help_menu.add_command(label="About…\tF1", command=self.show_about)
-        help_menu.add_command(label="Dubbing Guide…", command=self.show_dubbing_guide)
-        help_menu.add_command(label="Engine Speed Reference…", command=self.show_engine_performance_reference)
-        help_menu.add_command(label="GitHub Repository", command=self.open_repository)
-        help_mb = ttk.Menubutton(toolbar, text="Help", menu=help_menu, direction="below")
-        help_mb.grid(row=0, column=4, padx=4)
+        help_menu = Menu(bar, tearoff=0)
+        help_menu.add_command(
+            label="Keyboard shortcuts…", accelerator=self._accelerator("Keyboard shortcuts"),
+            command=self.show_shortcuts,
+        )
+        help_menu.add_command(label="Compare engines…", command=self.show_engine_performance_reference)
+        help_menu.add_command(label="Dubbing guide…", command=self.show_dubbing_guide)
+        help_menu.add_separator()
+        help_menu.add_command(label="Project on GitHub", command=self.open_repository)
+        help_menu.add_command(label="About…", command=self.show_about)
 
-        # Settings button
-        ttk.Button(toolbar, text="Settings", command=self.open_settings).grid(row=0, column=5, padx=(8, 4))
+        for label, menu in (
+            ("File", file_menu), ("Edit", edit_menu), ("View", view_menu), ("Voice", self.voice_menu),
+            ("Tools", tools_menu), ("Help", help_menu),
+        ):
+            # "Voice" takes Alt+O because "View" already uses Alt+V.
+            bar.add_cascade(label=label, menu=menu, underline=1 if label == "Voice" else 0)
+        self.root.configure(menu=bar)
 
-        # Sidebar toggle button
-        self.sidebar_icon = make_playback_icon(self.root, "options")
-        self.sidebar_toggle_btn = ttk.Button(toolbar, image=self.sidebar_icon, width=3, command=self._toggle_sidebar)
-        self.sidebar_toggle_btn.grid(row=0, column=6, padx=(4, 0))
-        add_tooltip(self.sidebar_toggle_btn, "Show or hide options")
+    def _build_toolbar(self, parent) -> ttk.Frame:
+        toolbar = ttk.Frame(parent, style="Toolbar.TFrame", padding=(12, 8))
+        self.generate_button = ttk.Button(toolbar, style="Accent.TButton", command=self._generate_or_cancel)
+        self.read_button = ttk.Button(toolbar, command=self.start_read_aloud)
+        self.load_button = ttk.Button(toolbar, command=self.load_text_file)
+        # Tooltips repeat the label for the compact, icon-only toolbar and add the shortcut.
+        for button, tip in (
+            (self.generate_button, "Create an audio file (F5)"),
+            (self.read_button, "Read the text aloud from the cursor (F6)"),
+            (self.load_button, "Open a text file (Ctrl+O)"),
+        ):
+            button.pack(side="left", padx=(0, 8))
+            add_tooltip(button, tip)
 
+        ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=(4, 12), pady=2)
+        self.pause_playback_button = ttk.Button(toolbar, command=self.pause_playback)
+        self.resume_playback_button = ttk.Button(toolbar, command=self.resume_playback)
+        self.stop_playback_button = ttk.Button(toolbar, command=self.stop_playback)
+        for button, icon, tip in (
+            (self.pause_playback_button, "pause", "Pause reading (F7)"),
+            (self.resume_playback_button, "resume", "Resume reading (F7)"),
+            (self.stop_playback_button, "stop", "Stop reading (Esc)"),
+        ):
+            button.configure(style="Icon.TButton", state="disabled")
+            set_button_icon(button, icon)
+            button.pack(side="left", padx=(0, 4))
+            add_tooltip(button, tip)
+
+        self.sidebar_toggle_btn = ttk.Button(toolbar, style="Icon.TButton", command=self._toggle_sidebar)
+        set_button_icon(self.sidebar_toggle_btn, "options")
+        self.sidebar_toggle_btn.pack(side="right")
+        add_tooltip(self.sidebar_toggle_btn, "Show or hide the options panel (F9)")
+        self._apply_toolbar_density()
         return toolbar
 
+    def _apply_toolbar_density(self) -> None:
+        """Show icons with labels, or only icons when the compact toolbar is chosen."""
+        self._set_generation_active(bool(self.worker and self.worker.is_alive()))
+        for button, icon, text in (
+            (self.read_button, "read", "Read aloud"),
+            (self.load_button, "load", "Open text"),
+        ):
+            self._label_toolbar_button(button, icon, text)
+
+    def _label_toolbar_button(self, button, icon: str, text: str, *, on_accent: bool = False) -> None:
+        compact = bool(self.settings.get("ui", {}).get("toolbar_compact", False))
+        button.configure(text="" if compact else f" {text}", compound="left", width=0)
+        set_button_icon(button, icon, on_accent=on_accent)
+
+    def _build_status_bar(self, parent) -> None:
+        ttk.Separator(parent, orient="horizontal").grid(row=4, column=0, columnspan=2, sticky="ew")
+        bar = ttk.Frame(parent, padding=(12, 4))
+        bar.grid(row=5, column=0, columnspan=2, sticky="ew")
+        bar.columnconfigure(0, weight=1)
+        # width=1 lets a long message be cut at the edge instead of widening the window.
+        self.status_label = ttk.Label(bar, textvariable=self.status, width=1)
+        self.status_label.grid(row=0, column=0, sticky="ew")
+        ttk.Label(bar, textvariable=self.text_stats, style="Hint.TLabel").grid(row=0, column=1, padx=12)
+        self.log_toggle_button = ttk.Button(bar, command=self._toggle_log, padding=(8, 2))
+        self.log_toggle_button.grid(row=0, column=2)
+
+        self.log_panel = ttk.Frame(parent, padding=(12, 0, 12, 12))
+        self.log_panel.grid(row=3, column=0, sticky="ew")
+        self.log_panel.columnconfigure(0, weight=1)
+        self.log = Text(self.log_panel, height=8, wrap="word", font=(FONT_MONO, 10), padx=10, pady=8)
+        self.log.grid(row=0, column=0, sticky="ew")
+        self.log.configure(state="disabled")
+        add_context_menu(self.log)
+        scroll = ttk.Scrollbar(self.log_panel, orient="vertical", command=self.log.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.log.configure(yscrollcommand=scroll.set)
+        actions = ttk.Frame(self.log_panel)
+        actions.grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Button(actions, text="Export log…", command=self.export_log).pack(side="left")
+        ttk.Button(actions, text="Clear", command=self._clear_log).pack(side="left", padx=(8, 0))
+        self._show_log_panel()
+
+    def _toggle_log(self) -> None:
+        self.log_visible.set(not self.log_visible.get())
+        self._apply_log_visibility()
+
+    def _show_log_panel(self) -> None:
+        visible = self.log_visible.get()
+        self.log_toggle_button.configure(text="Hide log" if visible else "Show log")
+        if visible:
+            self.log_panel.grid()
+            self.log.see("end")
+        else:
+            self.log_panel.grid_remove()
+
+    def _apply_log_visibility(self) -> None:
+        self._show_log_panel()
+        self.settings.setdefault("ui", {})["log_visible"] = self.log_visible.get()
+        save_app_settings(self.settings)
+
     def _build_sidebar(self) -> None:
-        """Build the collapsible sidebar with Options controls."""
-        sidebar = self.sidebar_frame
-        sidebar.columnconfigure(0, weight=1)
+        """Build the options panel: a short label above each full-width control."""
+        panel = ttk.Frame(self.sidebar_frame, style="Sidebar.TFrame", padding=(4, 12, 16, 12))
+        panel.pack(fill="both", expand=True)
+        panel.columnconfigure(0, weight=1, minsize=330)
+        row = 0
 
-        # Title
-        ttk.Label(sidebar, text="Options", style="Header.TLabel").grid(row=0, column=0, sticky="w", padx=12, pady=(12, 8))
+        def field(label) -> ttk.Frame:
+            """Add a caption and return a frame for the control and its small buttons."""
+            nonlocal row
+            source = {"textvariable": label} if isinstance(label, StringVar) else {"text": label}
+            ttk.Label(panel, style="Field.TLabel", **source).grid(row=row, column=0, sticky="w")
+            holder = ttk.Frame(panel, style="Sidebar.TFrame")
+            holder.grid(row=row + 1, column=0, sticky="ew", pady=(2, 10))
+            holder.columnconfigure(0, weight=1)
+            row += 2
+            return holder
 
-        controls = ttk.Frame(sidebar, padding=(12, 0, 12, 12))
-        controls.grid(row=1, column=0, sticky="nsew")
-        controls.columnconfigure(1, weight=1)
+        def small_button(holder, column: int, icon: str, tip: str, command) -> ttk.Button:
+            button = ttk.Button(holder, style="Icon.TButton", command=command)
+            set_button_icon(button, icon)
+            button.grid(row=0, column=column, padx=(6, 0))
+            add_tooltip(button, tip)
+            return button
 
-        # Language
-        ttk.Label(controls, text="Language").grid(row=0, column=0, sticky="w", pady=6)
         self.lang_box = ttk.Combobox(
-            controls,
+            field("Language"),
             textvariable=self.language_display,
             values=[language_display_name(c) for c in available_languages(self.piper_voice_options)],
             state="readonly",
-            width=16,
+            width=1,
         )
-        self.lang_box.grid(row=0, column=1, sticky="ew", pady=6)
+        self.lang_box.grid(row=0, column=0, sticky="ew")
 
-        # Engine
-        ttk.Label(controls, text="Engine").grid(row=1, column=0, sticky="w", pady=6)
+        engine_area = field("Engine")
         self.engine_box = ttk.Combobox(
-            controls,
+            engine_area,
             textvariable=self.engine,
             values=[ENGINE_AUTO, ENGINE_PIPER, ENGINE_XTTS, ENGINE_POCKET],
             state="readonly",
-            width=18,
+            width=1,
         )
-        self.engine_box.grid(row=1, column=1, sticky="ew", pady=6)
+        self.engine_box.grid(row=0, column=0, sticky="ew")
         self.engine_help_button = ttk.Button(
-            controls,
-            text="?",
-            width=3,
-            command=self.show_engine_performance_reference,
+            engine_area, text="?", style="Icon.TButton", width=2, command=self.show_engine_performance_reference
         )
-        self.engine_help_button.grid(row=1, column=2, sticky="w", padx=(4, 0))
-        add_tooltip(self.engine_help_button, "Engine performance reference (CPU)")
+        self.engine_help_button.grid(row=0, column=1, padx=(6, 0))
+        add_tooltip(self.engine_help_button, "Compare engine speed and memory use")
+        self.engine_hint = StringVar(value="")
+        ttk.Label(engine_area, textvariable=self.engine_hint, style="Hint.TLabel", wraplength=330).grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(4, 0)
+        )
 
-        # Voice (adaptive)
+        # One voice control per engine; _show_voice_widget() reveals the one in use.
         self.voice_label_var = StringVar(value="Voice")
-        ttk.Label(controls, textvariable=self.voice_label_var).grid(row=2, column=0, sticky="w", pady=6)
-        voice_area = ttk.Frame(controls)
-        voice_area.grid(row=2, column=1, sticky="ew", pady=6)
-        voice_area.columnconfigure(0, weight=1)
-
+        voice_area = field(self.voice_label_var)
         self.piper_voice_box = ttk.Combobox(
-            voice_area,
-            textvariable=self.piper_voice_label,
-            values=list(self.piper_voice_options.keys()),
-            state="readonly",
+            voice_area, textvariable=self.piper_voice_label, values=list(self.piper_voice_options), state="readonly",
+            width=1,
         )
         self.pocket_voice_box = ttk.Combobox(
-            voice_area,
-            textvariable=self.pocket_voice,
-            values=POCKET_PREDEFINED_VOICES,
-            state="readonly",
+            voice_area, textvariable=self.pocket_voice, values=POCKET_PREDEFINED_VOICES, state="readonly", width=1
         )
         self.speaker_name_entry = ttk.Combobox(
-            voice_area,
-            textvariable=self.speaker_name,
-            values=XTTS_BUILTIN_SPEAKERS,
-            state="normal",
+            voice_area, textvariable=self.speaker_name, values=XTTS_BUILTIN_SPEAKERS, state="normal", width=1
         )
         for widget in (self.piper_voice_box, self.pocket_voice_box, self.speaker_name_entry):
             widget.grid(row=0, column=0, sticky="ew")
             widget.grid_remove()
-        self.voice_preview_icons = {
-            "preview": make_playback_icon(self.root, "preview"),
-            "stop": make_playback_icon(self.root, "stop"),
-        }
-        self.voice_preview_button = ttk.Button(
-            controls,
-            image=self.voice_preview_icons["preview"],
-            width=3,
-            padding=(2, 2),
-            command=lambda: self.preview_selected_voice(),
-        )
-        self.voice_preview_button.grid(row=2, column=2, sticky="w", padx=(4, 0))
-        self.voice_preview_button._preview_icon = self.voice_preview_icons["preview"]
-        self.voice_preview_button._stop_icon = self.voice_preview_icons["stop"]
-        self.voice_preview_buttons.append(self.voice_preview_button)
-        add_tooltip(self.voice_preview_button, "Preview selected voice; click again to stop")
         add_context_menu(self.speaker_name_entry)
+        self.voice_preview_button = small_button(
+            voice_area, 1, "preview", "Hear this voice; press again to stop", lambda: self.preview_selected_voice()
+        )
+        self.voice_preview_buttons.append(self.voice_preview_button)
+        small_button(voice_area, 2, "add", "Get more voices", self.open_voice_wizard)
 
-        # Reference WAV
-        ttk.Label(controls, text="Reference WAV").grid(row=3, column=0, sticky="w", pady=6)
-        self.speaker_wav_entry = ttk.Entry(controls, textvariable=self.speaker_wav)
-        self.speaker_wav_entry.grid(row=3, column=1, sticky="ew", pady=6)
+        reference_area = field("Reference recording (optional, to clone a voice)")
+        self.speaker_wav_entry = ttk.Entry(reference_area, textvariable=self.speaker_wav, width=1)
+        self.speaker_wav_entry.grid(row=0, column=0, sticky="ew")
         add_context_menu(self.speaker_wav_entry)
-        self.speaker_wav_button = ttk.Button(controls, text="Browse", command=self.pick_reference_wav)
-        self.speaker_wav_button.grid(row=3, column=2, sticky="e", pady=6, padx=(4, 0))
+        self.speaker_wav_button = small_button(
+            reference_area, 1, "browse", "Choose a WAV recording", self.pick_reference_wav
+        )
 
-        # Output file
-        ttk.Label(controls, text="Output file").grid(row=4, column=0, sticky="w", pady=6)
-        output_file_entry = ttk.Entry(controls, textvariable=self.output_file)
-        output_file_entry.grid(row=4, column=1, sticky="ew", pady=6)
-        add_context_menu(output_file_entry)
-        ttk.Button(controls, text="Save As", command=self.pick_output_file).grid(row=4, column=2, sticky="e", pady=6, padx=(4, 0))
-
-        # Speed
-        self.speed_label = ttk.Label(controls, text="Speed: 1.0x")
-        self.speed_label.grid(row=5, column=0, sticky="w", pady=6)
+        self.speed_label = ttk.Label(panel, text="Speed: 1.0x", style="Field.TLabel")
+        self.speed_label.grid(row=row, column=0, sticky="w")
         self.speed_slider = ttk.Scale(
-            controls,
-            from_=0.5,
-            to=2.0,
-            variable=self.speed,
-            orient="horizontal",
-            command=self._on_speed_changed,
+            panel, from_=0.5, to=2.0, variable=self.speed, orient="horizontal", command=self._on_speed_changed
         )
-        self.speed_slider.grid(row=5, column=1, columnspan=2, sticky="ew", pady=6)
+        self.speed_slider.grid(row=row + 1, column=0, sticky="ew", pady=(4, 12))
+        row += 2
 
-        # Engine hint
-        self.engine_hint = StringVar(value="")
-        ttk.Label(controls, textvariable=self.engine_hint, style="Hint.TLabel").grid(
-            row=6, column=0, columnspan=3, sticky="w", pady=(8, 0)
-        )
+        output_area = field("Save audio to")
+        self.output_file_entry = ttk.Entry(output_area, textvariable=self.output_file, width=1)
+        self.output_file_entry.grid(row=0, column=0, sticky="ew")
+        # A path is most useful from its end: the file name.
+        self.output_file.trace_add("write", lambda *_: self.root.after_idle(self.output_file_entry.xview_moveto, 1))
+        self.root.after_idle(self.output_file_entry.xview_moveto, 1)
+        add_context_menu(self.output_file_entry)
+        small_button(output_area, 1, "browse", "Choose where to save", self.pick_output_file)
 
+        # Shown only while a language-practice batch is loaded.
+        self.practice_panel = ttk.Frame(panel, style="Sidebar.TFrame")
+        self.practice_panel.grid(row=row, column=0, sticky="ew")
         self.read_translations_check = ttk.Checkbutton(
-            controls,
-            text="Read English translations",
-            variable=self.read_translations,
-            state="disabled",
+            self.practice_panel, text="Read English translations", variable=self.read_translations
         )
-        self.read_translations_check.grid(row=7, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self.read_translations_check.pack(anchor="w")
         self.export_pairs_button = ttk.Button(
-            controls,
-            text="Export language pairs",
-            command=self.export_language_pairs,
-            state="disabled",
+            self.practice_panel, text="Export language pairs…", command=self.export_language_pairs
         )
-        self.export_pairs_button.grid(
-            row=8, column=0, columnspan=3, sticky="w", pady=(6, 0)
-        )
+        self.export_pairs_button.pack(anchor="w", pady=(6, 0))
+        self.practice_panel.grid_remove()
 
     def _build_text_area(self) -> None:
         """Build the main text editing area."""
         self.textbox = ttk.Frame(self.text_area_frame)
-        self.textbox.grid(row=0, column=0, sticky="nsew", padx=8, pady=(0, 8))
+        self.textbox.grid(row=0, column=0, sticky="nsew", padx=12, pady=12)
         self.textbox.columnconfigure(0, weight=1)
         self.textbox.rowconfigure(0, weight=1)
 
         self.text = Text(
             self.textbox,
             wrap="word",
-            font=(FONT_BODY, 11),
-            padx=12,
-            pady=12,
+            width=1,
+            height=1,
+            font=(FONT_BODY, self._editor_font_size()),
+            padx=16,
+            pady=14,
+            spacing2=3,
+            spacing3=4,
             undo=True,
             exportselection=False,
-            bg=TEXT_BG,
-            fg=THEMES[CURRENT_THEME]["label_fg"],
-            relief="flat",
-            insertbackground=ACCENT,
-            highlightthickness=1,
-            highlightbackground=TEXT_BORDER,
-            highlightcolor=ACCENT,
         )
         self.text.grid(row=0, column=0, sticky="nsew")
         add_context_menu(self.text)
         text_scroll = ttk.Scrollbar(self.textbox, orient="vertical", command=self.text.yview)
-        text_scroll.grid(row=0, column=1, sticky="ns")
+        text_scroll.grid(row=0, column=1, sticky="ns", padx=(4, 0))
         self.text.configure(yscrollcommand=text_scroll.set)
-        self.text.tag_configure(READ_ALOUD_LINE_TAG, background=READ_ALOUD_HIGHLIGHT)
-        self.text.bind("<FocusIn>", self._on_text_focus_in)
-        self.text.bind("<FocusOut>", self._on_text_focus_out)
         self.text.bind("<ButtonRelease-1>", self.on_text_click)
         self.text.bind("<ButtonRelease-1>", self.update_selection_cache, add="+")
         self.text.bind("<KeyRelease>", self.update_selection_cache, add="+")
         self.text.bind("<<Modified>>", self._on_text_change, add="+")
-        self._show_text_placeholder()
+        # The hint is a label over the editor, never editor content: it cannot be
+        # read aloud, undone into the text, or mistaken for unsaved work.
+        self.placeholder = ttk.Label(self.text, text=TEXT_PLACEHOLDER, style="Placeholder.TLabel", cursor="xterm")
+        self.placeholder.bind("<Button-1>", lambda _event: self.text.focus_set())
+        self._refresh_text_state()
 
-    def _show_text_placeholder(self) -> None:
-        """Show the text editor's usage hint when it is empty and unfocused."""
-        if self.text.get("1.0", "end-1c") or self.text.focus_get() == self.text:
-            return
-        self.text.insert("1.0", TEXT_PLACEHOLDER)
-        self.text.configure(fg=MUTED_TEXT)
-        self._text_placeholder_visible = True
+    def _editor_font_size(self) -> int:
+        size = self.settings.get("ui", {}).get("font_size", 11)
+        return max(9, min(24, size)) if isinstance(size, int) else 11
 
-    def _hide_text_placeholder(self) -> None:
-        if not getattr(self, "_text_placeholder_visible", False):
-            return
-        self.text.delete("1.0", "end")
-        self.text.configure(fg=THEMES[CURRENT_THEME]["label_fg"])
-        self._text_placeholder_visible = False
+    def _refresh_text_state(self) -> None:
+        """Update the empty-editor hint and the word count."""
+        words = len(self.text.get("1.0", "end-1c").split())
+        if words or self.text.get("1.0", "end-1c"):
+            self.placeholder.place_forget()
+        else:
+            self.placeholder.place(x=0, y=0)  # inside the editor's own padding
+        self.text_stats.set(describe_text_length(words, self.speed.get()))
 
     def _on_text_change(self, _event=None) -> None:
         if self.text.edit_modified():
             self._text_dirty = True
             self.text.edit_modified(False)
+            self._refresh_text_state()
 
     def _check_dirty_and_confirm(self) -> bool:
         if not self._text_dirty:
@@ -5477,13 +5634,11 @@ class App:
         return True
 
     def _mark_text_clean(self) -> None:
+        # <<Modified>> arrives later; clearing the widget's own flag stops it from
+        # marking freshly loaded text as unsaved.
+        self.text.edit_modified(False)
         self._text_dirty = False
-
-    def _on_text_focus_in(self, _event=None):
-        self._hide_text_placeholder()
-
-    def _on_text_focus_out(self, _event=None):
-        self._show_text_placeholder()
+        self._refresh_text_state()
 
     def _toggle_sidebar(self) -> None:
         if self.sidebar_collapsed.get():
@@ -5494,44 +5649,57 @@ class App:
     def _collapse_sidebar(self) -> None:
         self.sidebar_frame.grid_remove()
         self.sidebar_collapsed.set(True)
+        self.options_shown.set(False)
         self.settings.setdefault("ui", {})["sidebar_collapsed"] = True
         save_app_settings(self.settings)
 
     def _expand_sidebar(self) -> None:
         self.sidebar_frame.grid()
         self.sidebar_collapsed.set(False)
+        self.options_shown.set(True)
         self.settings.setdefault("ui", {})["sidebar_collapsed"] = False
         save_app_settings(self.settings)
 
-    def _confirm_exit(self) -> None:
-        """Confirm exit if setting is enabled."""
-        # Check for running generation/preview workers
-        if self.worker and self.worker.is_alive():
-            if not ask_yes_no(self.root, "Generation running", "Audio generation is in progress. Stop and exit?"):
-                return
-            self.cancel_generation()
-            self.root.after(100, self._exit_after_generation_stops)
-            return
-        if self.preview_worker and self.preview_worker.is_alive():
-            if not ask_yes_no(self.root, "Preview running", "Read-aloud preview is in progress. Stop and exit?"):
-                return
-            self.stop_playback()
-        if self.settings.get("general", {}).get("confirm_on_exit", True):
-            if not ask_yes_no(self.root, "Exit", "Are you sure you want to exit?"):
-                return
-        self.root.quit()
+    def _running_workers(self) -> dict[str, threading.Thread]:
+        """Background work that leaving the app would interrupt, by what to call it."""
+        candidates = {
+            "Audio generation": self.worker,
+            "Document conversion": getattr(self.doc_wizard, "worker", None),
+            "Dubbing": getattr(self.dub_wizard, "worker", None),
+        }
+        return {name: worker for name, worker in candidates.items() if worker is not None and worker.is_alive()}
 
-    def _exit_after_generation_stops(self) -> None:
-        if self.worker and self.worker.is_alive():
-            self.root.after(100, self._exit_after_generation_stops)
+    def _confirm_exit(self) -> None:
+        """Leave the app, asking once and naming anything that would be lost."""
+        losses = [f"{name} is still running." for name in self._running_workers()]
+        if self._text_dirty and self.get_text_content().strip():
+            losses.append("Your text has changes that are not saved in a file.")
+        if losses:
+            question = "\n".join(losses) + "\n\nStop and exit anyway?"
+        elif self.settings.get("general", {}).get("confirm_on_exit", True):
+            question = "Ready to leave?"
+        else:
+            question = ""
+        if question and not ask_yes_no(self.root, "Exit", question):
             return
-        self._confirm_exit()
+        self.generation_cancel_event.set()
+        for wizard in (self.doc_wizard, self.dub_wizard):
+            if wizard is not None:
+                wizard.stop_event.set()
+        self.stop_playback()
+        self._quit_when_idle(time.monotonic() + 5)
+
+    def _quit_when_idle(self, deadline: float) -> None:
+        """Give workers a moment to stop cleanly, without freezing the window."""
+        if self._running_workers() and time.monotonic() < deadline:
+            self.root.after(100, self._quit_when_idle, deadline)
+            return
+        self.root.quit()
 
     def new_document(self) -> None:
         """Clear the text area for a new document."""
         if not self._check_dirty_and_confirm():
             return
-        self._hide_text_placeholder()
         self.text.delete("1.0", "end")
         self.clear_language_practice()
         self.last_selection_start_offset = None
@@ -5555,7 +5723,6 @@ class App:
         lines: list[str] = []
         for target, translation in pairs:
             lines.extend((target.strip(), translation.strip(), ""))
-        self._hide_text_placeholder()
         self.text.delete("1.0", END)
         self.text.insert("1.0", "\n".join(lines).rstrip())
         self.practice_session = LanguagePracticeSession(
@@ -5565,8 +5732,7 @@ class App:
         )
         self.read_translations.set(True)
         self.language_display.set(language_display_name(language))
-        self.read_translations_check.configure(state="normal")
-        self.export_pairs_button.configure(state="normal")
+        self.practice_panel.grid()
         self.last_selection_start_offset = None
         self.clear_read_aloud_highlight()
         self.root.lift()
@@ -5581,10 +5747,8 @@ class App:
         self.practice_session = None
         if hasattr(self, "read_translations"):
             self.read_translations.set(True)
-        if hasattr(self, "read_translations_check"):
-            self.read_translations_check.configure(state="disabled")
-        if hasattr(self, "export_pairs_button"):
-            self.export_pairs_button.configure(state="disabled")
+        if hasattr(self, "practice_panel"):
+            self.practice_panel.grid_remove()
 
     def current_language_pairs(self) -> list[tuple[str, str]]:
         if getattr(self, "practice_session", None) is None:
@@ -5682,8 +5846,33 @@ class App:
         self.log.configure(state="disabled")
 
     def open_settings(self) -> None:
-        """Open the settings dialog."""
-        SettingsDialog(self)
+        """Open the settings dialog, or bring the open one forward."""
+        if self.settings_dialog is not None and self.settings_dialog.window.winfo_exists():
+            self.settings_dialog.window.lift()
+            return
+        self.settings_dialog = SettingsDialog(self)
+
+    def on_settings_applied(self, previous: dict) -> None:
+        """Make saved settings take effect in the running app."""
+        global PIPER_VOICE_DIR, POCKET_VOICE_DIR
+
+        def changed(section: str, key: str) -> bool:
+            return self.settings.get(section, {}).get(key) != previous.get(section, {}).get(key)
+
+        paths = self.settings.get("paths", {})
+        if changed("paths", "piper_voice_dir") or changed("paths", "pocket_voice_dir"):
+            PIPER_VOICE_DIR = Path(paths.get("piper_voice_dir", "voices/piper"))
+            POCKET_VOICE_DIR = Path(paths.get("pocket_voice_dir", "voices/pocket"))
+            self.reload_piper_voices()
+        if changed("paths", "output_folder") or changed("audio", "default_format"):
+            self.output_file.set(str(self._default_output_path()))
+        self.text.configure(font=(FONT_BODY, self._editor_font_size()))
+        self._apply_toolbar_density()
+
+    def _default_output_path(self) -> Path:
+        folder = self.settings.get("paths", {}).get("output_folder") or str(get_default_music_folder())
+        suffix = str(self.settings.get("audio", {}).get("default_format", "MP3")).lower()
+        return (Path(folder) / f"speech.{suffix}").resolve()
 
     def show_about(self) -> None:
         """Show the about dialog."""
@@ -5838,7 +6027,7 @@ class App:
         # 6. Tell the user what the resolved engine can do.
         summary = ENGINE_SUMMARIES.get(resolved, "")
         if self.engine.get() == ENGINE_AUTO and resolved in ENGINE_SUMMARIES:
-            summary = f"Auto → {resolved}. {summary}"
+            summary = f"Using {resolved}. {summary}"
         self.engine_hint.set(summary)
 
     def preview_selected_voice(self) -> None:
@@ -5883,10 +6072,7 @@ class App:
         if button not in self.voice_preview_buttons:
             self.voice_preview_buttons.append(button)
         for candidate in self.voice_preview_buttons:
-            candidate.configure(
-                image=getattr(candidate, "_stop_icon", make_playback_icon(self.root, "stop")),
-                state="normal",
-            )
+            set_button_icon(candidate, "stop")
         stop_event = self.voice_preview_stop_event
         self.voice_preview_worker = threading.Thread(
             target=self._run_voice_preview,
@@ -5935,14 +6121,8 @@ class App:
 
     def _finish_voice_preview(self) -> None:
         for button in getattr(self, "voice_preview_buttons", []):
-            try:
-                if button.winfo_exists():
-                    button.configure(
-                        image=getattr(button, "_preview_icon", ""),
-                        state="normal",
-                    )
-            except Exception:
-                continue
+            if button.winfo_exists():
+                set_button_icon(button, "preview")
 
     def _generate_or_cancel(self) -> None:
         if self.worker and self.worker.is_alive():
@@ -5953,14 +6133,12 @@ class App:
     def _set_generation_active(self, active: bool) -> None:
         if not hasattr(self, "generate_button"):
             return
-        compact = bool(self.settings.get("ui", {}).get("toolbar_compact", False))
-        self.generate_button.configure(
-            text="" if compact else ("Stop generation" if active else "Generate audio"),
-            image=(self.playback_icons["stop"] if compact and active else self.toolbar_icons["generate"] if compact else ""),
-            state="normal",
+        self._label_toolbar_button(
+            self.generate_button,
+            "stop" if active else "generate",
+            "Stop generation" if active else "Generate audio",
+            on_accent=True,
         )
-        if compact:
-            add_tooltip(self.generate_button, "Stop generation" if active else "Generate audio")
 
     def cancel_generation(self) -> None:
         if self.worker is None or not self.worker.is_alive():
@@ -6277,7 +6455,6 @@ class App:
         if content is None:
             show_error(self.root, "Decode failed", f"Could not decode {path}. Tried: UTF-8, CP1252, Latin-1")
             return
-        self._hide_text_placeholder()
         self.text.delete("1.0", END)
         self.text.insert("1.0", content)
         self.clear_language_practice()

@@ -67,8 +67,8 @@ def controller():
     value.practice_session = None
     value.read_translations = Var(False)
     value.language_display = Var("Hungarian")
-    value.read_translations_check = MagicMock()
-    value.export_pairs_button = MagicMock()
+    value.practice_panel = MagicMock()
+    value.options_shown = Var(True)
     value.clear_read_aloud_highlight = MagicMock()
     value.enqueue_log = MagicMock()
     value.settings = {"general": {"confirm_on_exit": True}}
@@ -78,6 +78,7 @@ def controller():
     value.worker = None
     value.voice_wizard = value.doc_wizard = value.lang_learning_wizard = None
     value._text_dirty = False
+    value._mark_text_clean = MagicMock()
     return value
 
 
