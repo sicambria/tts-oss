@@ -630,7 +630,7 @@ class TestLoadTextFile:
         app.text.delete = MagicMock()
         app.text.insert = MagicMock()
         with patch("app.filedialog.askopenfilename", return_value="/tmp/test.txt"):
-            with patch("pathlib.Path.read_text", return_value="file content"):
+            with patch("pathlib.Path.read_bytes", return_value=b"file content"):
                 app.load_text_file()
         app.text.insert.assert_called_with("1.0", "file content")
 

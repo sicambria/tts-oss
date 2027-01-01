@@ -13,7 +13,7 @@ or local web server.
 
 - **Listen or save.** Read text aloud with the current line highlighted, or create an MP3, OGG, or WAV file.
 - **Choose a language first.** The app then offers the engines and voices that can speak it.
-- **Convert documents.** DOCX, ODT, PDF, EPUB, and MOBI, one file each, merged, or split by chapter.
+- **Convert documents.** PDF, DOCX, DOC, ODT, RTF, TXT, Markdown, HTML, EPUB, MOBI, AZW3, PPTX, PPT, and ODP; one file each, merged, or split by chapter.
 - **Dub audio and video.** Transcribe, translate, and re-voice while keeping the music.
 - **Practise a language.** Generate Portuguese or Spanish sentences paired with English.
 
@@ -53,6 +53,10 @@ Linux or macOS, run `./setup.sh --with-dubbing`; on Windows, run `.\setup.ps1 -W
 icons or accented letters appear as boxes, your Python was built without Xft font
 support; [KNOWN_ISSUES.md](KNOWN_ISSUES.md) explains the fix.
 
+**Optional helpers.** [LibreOffice](https://www.libreoffice.org) opens DOC, RTF, and
+presentation files. [Calibre](https://calibre-ebook.com) is needed only to choose a page range
+in an e-book. [Documents](#documents) lists which format needs what.
+
 ## Start
 
 ```bash
@@ -65,7 +69,7 @@ support; [KNOWN_ISSUES.md](KNOWN_ISSUES.md) explains the fix.
 
 ## Everyday use
 
-1. Type or paste text, or open a text file.
+1. Type or paste text, or open a text file or [document](#documents).
 2. Choose a language in the options panel. Engine and voice adapt to it.
 3. Press the speaker button beside the voice to hear a sample.
 4. Choose **Read aloud** to listen, or **Generate audio** to save a file.
@@ -83,7 +87,7 @@ Good to know:
 
 | Keys | Action |
 |---|---|
-| Ctrl+N, Ctrl+O, Ctrl+S | New text, open text file, save audio as |
+| Ctrl+N, Ctrl+O, Ctrl+S | New text, open text or document, save audio as |
 | F5 | Generate audio |
 | F6, F7, Esc | Read aloud, pause or resume, stop |
 | F9, Ctrl+L | Show or hide the options panel, the log |
@@ -110,9 +114,28 @@ before its first download.
 
 ### Documents
 
-**Tools > Convert documents to audio…** Each document is handled on its own, so one that
+**Tools > Convert documents to audio…** turns one or many documents into audio files.
+
+![The Documents to audio window with five files of different formats ready to convert](assets/images/Documents-to-audio-screenshot.png)
+
+| Kind | Formats | Needs |
+|---|---|---|
+| Text documents | PDF, DOCX, ODT, TXT, Markdown, HTML | Nothing extra |
+| Older and exchange formats | DOC, RTF | LibreOffice |
+| Presentations | PPTX, PPT, ODP | LibreOffice |
+| E-books | EPUB, MOBI, AZW3 | Nothing extra |
+
+To hear or edit a single document first, open it in the main window with **Open text**
+(Ctrl+O). Your current text stays until the document has been read. Markdown opens there
+exactly as written; the converter leaves its symbols out.
+
+You can convert a range of pages from any format. For anything other than PDF, this uses
+LibreOffice, or Calibre for e-books.
+
+Each document is handled on its own, so one that
 cannot be read does not stop the others, and the summary names any that need attention.
-Scanned PDFs hold pictures rather than text and need OCR first.
+Scanned PDFs hold pictures rather than text and need OCR first. Copy-protected (DRM) books
+and spreadsheets are not supported.
 
 ### Dubbing
 
@@ -128,6 +151,7 @@ and export them as text, Anki CSV, or JSON.
 
 ## If something goes wrong
 
+- **A DOC, RTF, or presentation does not open.** Install LibreOffice, then try again.
 - **The first XTTS run seems stuck.** It is downloading and loading a large model. The log shows progress.
 - **Piper does not start.** Run setup again; it restores missing packages and voices.
 - **No sound.** Check the system audio output, then the log for a `pygame` message.

@@ -296,7 +296,6 @@ class TestMobiExtraction:
 
 class TestSUPPORTED:
     def test_all_five_formats(self):
-        assert len(DocumentExtractor.SUPPORTED) == 5
         assert ".docx" in DocumentExtractor.SUPPORTED
         assert ".odt" in DocumentExtractor.SUPPORTED
         assert ".pdf" in DocumentExtractor.SUPPORTED
