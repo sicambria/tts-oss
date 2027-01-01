@@ -118,6 +118,14 @@ def test_conversion_problems_are_explained(tmp_path, converter, monkeypatch):
         DocumentExtractor.extract_text(tmp_path / "book.epub", 1, 2)
 
 
+def test_random_bytes_are_not_passed_to_libreoffice(tmp_path, converter):
+    path = tmp_path / "old.doc"
+    path.write_bytes(b"\x07\x00\x93junk" * 50)
+    with pytest.raises(RuntimeError, match="old.doc is damaged or is not a DOC document"):
+        DocumentExtractor.extract_text(path)
+    assert not converter.commands
+
+
 def test_libreoffice_is_found_where_windows_installs_it(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module.shutil, "which", lambda _name: None)
     monkeypatch.setenv("ProgramFiles", str(tmp_path))
@@ -236,3 +244,4 @@ def test_stop_ends_a_running_conversion_without_blaming_the_document(real_app, t
     wizard.stop_event.set()
     real_app.run_until(lambda: not wizard._processing)
     assert not wizard._failed_documents
+    assert wizard.doc_status == {path: "Stopped"}

@@ -1392,6 +1392,11 @@ class DocumentExtractor:
             arguments = [str(filepath), str(expected)]
         else:
             tool, executable = "LibreOffice", find_libreoffice()
+            with filepath.open("rb") as file:
+                start = file.read(4096)
+            # LibreOffice opens any bytes as text. Office files are OLE or ZIP; the rest have no NULs.
+            if b"\0" in start and not start.startswith((b"\xd0\xcf\x11\xe0", b"PK\x03\x04", b"\xff\xfe", b"\xfe\xff")):
+                raise RuntimeError(f"{filepath.name} is damaged or is not a {kind} document.")
             # Its own profile: with the user's, an open LibreOffice window would take over the job.
             arguments = [
                 f"-env:UserInstallation={(output_dir / 'profile').as_uri()}",
@@ -4440,6 +4445,7 @@ class DocumentToAudioWizard:
                         ),
                     )
             except InterruptedError:  # Stop was pressed while a converter was running
+                _call_in_window(self.window, lambda p=doc_path: self._update_doc_status(p, "Stopped"))
                 return
             except Exception as exc:  # one unreadable document must not end the batch
                 self._record_failure(doc_path, str(exc))
