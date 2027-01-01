@@ -13,7 +13,7 @@ or local web server.
 
 - **Listen or save.** Read text aloud with the current line highlighted, or create an MP3, OGG, or WAV file.
 - **Choose a language first.** The app then offers the engines and voices that can speak it.
-- **Convert documents.** DOCX, ODT, PDF, EPUB, and MOBI, one file each, merged, or split by chapter.
+- **Convert documents.** PDF, DOCX, DOC, ODT, RTF, TXT, Markdown, HTML, EPUB, MOBI, AZW3, PPTX, PPT, and ODP; one file each, merged, or split by chapter.
 - **Dub audio and video.** Transcribe, translate, and re-voice while keeping the music.
 - **Practise a language.** Generate Portuguese or Spanish sentences paired with English.
 
@@ -53,6 +53,11 @@ Linux or macOS, run `./setup.sh --with-dubbing`; on Windows, run `.\setup.ps1 -W
 icons or accented letters appear as boxes, your Python was built without Xft font
 support; [KNOWN_ISSUES.md](KNOWN_ISSUES.md) explains the fix.
 
+**Optional: LibreOffice and Calibre.** [LibreOffice](https://www.libreoffice.org) reads DOC,
+RTF, PPTX, PPT, and ODP files, and lets you choose a page range in text documents. [Calibre](https://calibre-ebook.com)
+does the same for page ranges in EPUB, MOBI, and AZW3 books. Every other format works without them.
+Copy-protected (DRM) books cannot be read, and scanned pages need text recognition (OCR) first.
+
 ## Start
 
 ```bash
@@ -65,7 +70,7 @@ support; [KNOWN_ISSUES.md](KNOWN_ISSUES.md) explains the fix.
 
 ## Everyday use
 
-1. Type or paste text, or open a text file.
+1. Type or paste text, or open a text file or document (the same formats as above).
 2. Choose a language in the options panel. Engine and voice adapt to it.
 3. Press the speaker button beside the voice to hear a sample.
 4. Choose **Read aloud** to listen, or **Generate audio** to save a file.
@@ -83,7 +88,7 @@ Good to know:
 
 | Keys | Action |
 |---|---|
-| Ctrl+N, Ctrl+O, Ctrl+S | New text, open text file, save audio as |
+| Ctrl+N, Ctrl+O, Ctrl+S | New text, open text or document, save audio as |
 | F5 | Generate audio |
 | F6, F7, Esc | Read aloud, pause or resume, stop |
 | F9, Ctrl+L | Show or hide the options panel, the log |

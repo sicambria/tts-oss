@@ -52,6 +52,7 @@ from tkinter import ttk
 from pydub import AudioSegment
 from pydub.exceptions import CouldntEncodeError
 
+from dubbing import proc
 from ui_icons import icon_png
 
 MODEL_NAME = "tts_models/multilingual/multi-dataset/xtts_v2"
@@ -1317,43 +1318,97 @@ def chapters_from_blocks(
     return chapters
 
 
+def decode_text(data: bytes) -> tuple[str, str]:
+    """Return ``(text, encoding)`` for a plain text file, or raise ``ValueError`` if it is not text."""
+    encodings = ("utf-8-sig", "cp1252", "latin-1")
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encodings = ("utf-16",)
+    elif b"\0" in data:
+        raise ValueError("This file does not contain plain text.")
+    for encoding in encodings:
+        try:
+            text = data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        return text.replace("\r\n", "\n").replace("\r", "\n"), encoding.removesuffix("-sig")
+    raise ValueError("The text encoding of this file could not be recognised.")
+
+
+def find_libreoffice() -> str | None:
+    """LibreOffice's command, also where its Windows and macOS installers put it (not on PATH)."""
+    found = shutil.which("libreoffice") or shutil.which("soffice")
+    if found:
+        return found
+    candidates = [Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")]
+    for variable in ("ProgramFiles", "ProgramFiles(x86)"):
+        if os.environ.get(variable):
+            candidates.append(Path(os.environ[variable]) / "LibreOffice" / "program" / "soffice.exe")
+    return next((str(path) for path in candidates if path.is_file()), None)
+
+
 class DocumentExtractor:
     SUPPORTED = {
-        ".docx": "DOCX",
-        ".odt": "ODT",
         ".pdf": "PDF",
+        ".docx": "DOCX",
+        ".doc": "DOC",
+        ".odt": "ODT",
+        ".rtf": "RTF",
+        ".txt": "TXT",
+        ".md": "Markdown",
+        ".html": "HTML",
+        ".htm": "HTML",
         ".epub": "EPUB",
         ".mobi": "MOBI",
+        ".azw3": "AZW3",
+        ".pptx": "PPTX",
+        ".ppt": "PPT",
+        ".odp": "ODP",
     }
+    KINDLE = frozenset({".mobi", ".azw3"})
+    SLIDES = frozenset({".pptx", ".ppt", ".odp"})  # read as PDF, one page per slide
+    VIA_DOCX = frozenset({".doc", ".rtf"})
+    VIA_HTML = frozenset({".html", ".htm", ".md"})
 
     @staticmethod
-    def _render_to_pdf(filepath: Path, output_dir: Path) -> Path:
-        suffix = filepath.suffix.lower()
-        if suffix in {".docx", ".odt"}:
-            executable = shutil.which("libreoffice") or shutil.which("soffice")
-            command = [executable or "libreoffice", "--headless", "--convert-to", "pdf", "--outdir", str(output_dir), str(filepath)]
-            expected = output_dir / f"{filepath.stem}.pdf"
-        elif suffix in {".epub", ".mobi"}:
-            executable = shutil.which("ebook-convert")
-            expected = output_dir / f"{filepath.stem}.pdf"
-            command = [executable or "ebook-convert", str(filepath), str(expected)]
+    def file_types() -> list[tuple[str, str]]:
+        """File dialog filters: every format together, then each one."""
+        patterns: dict[str, list[str]] = {}
+        for ext, name in DocumentExtractor.SUPPORTED.items():
+            patterns.setdefault(name, []).append(f"*{ext}")
+        every = " ".join(f"*{ext}" for ext in DocumentExtractor.SUPPORTED)
+        return [
+            ("All supported documents", every),
+            *((f"{name} files", " ".join(globs)) for name, globs in patterns.items()),
+            ("All files", "*.*"),
+        ]
+
+    @staticmethod
+    def _convert(filepath: Path, output_dir: Path, target: str) -> Path:
+        """Convert a document to ``target`` ("pdf" or "docx") with LibreOffice or Calibre."""
+        kind = filepath.suffix.lstrip(".").upper()
+        expected = output_dir / f"{filepath.stem}.{target}"
+        if filepath.suffix.lower() in DocumentExtractor.KINDLE | {".epub"}:
+            tool, executable = "Calibre", shutil.which("ebook-convert")
+            arguments = [str(filepath), str(expected)]
         else:
-            raise ValueError(f"Page ranges are unsupported for {suffix or 'this file type'}.")
+            tool, executable = "LibreOffice", find_libreoffice()
+            # Its own profile: with the user's, an open LibreOffice window would take over the job.
+            arguments = [
+                f"-env:UserInstallation={(output_dir / 'profile').as_uri()}",
+                "--headless", "--convert-to", target, "--outdir", str(output_dir), str(filepath),
+            ]
         if executable is None:
-            raise RuntimeError(f"Cannot apply page ranges to {suffix.upper()}: required converter is not installed.")
-        try:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False)
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(f"Converting {filepath.name} to PDF timed out.") from exc
+            raise RuntimeError(f"Reading this {kind} file needs {tool}, which was not found. Please install it and try again.")
+        result = proc.run([executable, *arguments], timeout=180)
         if result.returncode != 0 or not expected.is_file():
-            detail = (result.stderr or result.stdout).strip()
-            raise RuntimeError(f"Could not convert {filepath.name} to PDF for page selection.{f' {detail}' if detail else ''}")
+            detail = result.stdout.strip()
+            raise RuntimeError(f"{tool} could not convert {filepath.name}.{f' {detail}' if detail else ''}")
         return expected
 
     @staticmethod
     def _extract_rendered_pdf(filepath: Path, from_page: int | None, to_page: int | None, chapters: bool, min_level: str = "all"):
         with tempfile.TemporaryDirectory(prefix="tts-oss-pages-") as temp_dir:
-            pdf_path = DocumentExtractor._render_to_pdf(filepath, Path(temp_dir))
+            pdf_path = DocumentExtractor._convert(filepath.resolve(), Path(temp_dir), "pdf")
             if chapters:
                 return DocumentExtractor._extract_pdf_chapters(pdf_path, min_level, from_page, to_page)
             return DocumentExtractor._extract_pdf(pdf_path, from_page, to_page)
@@ -1384,7 +1439,10 @@ class DocumentExtractor:
     @staticmethod
     def extract_text(filepath: Path, from_page: int | None = None, to_page: int | None = None) -> str:
         suffix = filepath.suffix.lower()
-        if (from_page is not None or to_page is not None) and suffix != ".pdf":
+        if suffix not in DocumentExtractor.SUPPORTED:
+            raise ValueError(f"Unsupported document format: {suffix}")
+        has_range = from_page is not None or to_page is not None
+        if suffix in DocumentExtractor.SLIDES or (has_range and suffix != ".pdf"):
             return DocumentExtractor._extract_rendered_pdf(filepath, from_page, to_page, chapters=False)
         if suffix == ".docx":
             return DocumentExtractor._extract_docx(filepath)
@@ -1394,9 +1452,29 @@ class DocumentExtractor:
             return DocumentExtractor._extract_pdf(filepath, from_page=from_page, to_page=to_page)
         if suffix == ".epub":
             return DocumentExtractor._extract_epub(filepath)
-        if suffix == ".mobi":
+        if suffix in DocumentExtractor.KINDLE:
             return DocumentExtractor._extract_mobi(filepath)
-        raise ValueError(f"Unsupported document format: {suffix}")
+        if suffix == ".txt":
+            return decode_text(filepath.read_bytes())[0]
+        return "\n\n".join(text for _level, text in DocumentExtractor._converted_blocks(filepath))
+
+    @staticmethod
+    def _converted_blocks(filepath: Path) -> list[tuple[int | None, str]]:
+        """Text blocks of the formats that are read as HTML or through a temporary DOCX."""
+        suffix = filepath.suffix.lower()
+        if suffix in DocumentExtractor.VIA_DOCX:
+            import docx
+
+            with tempfile.TemporaryDirectory(prefix="tts-oss-docx-") as temp_dir:
+                converted = DocumentExtractor._convert(filepath.resolve(), Path(temp_dir), "docx")
+                return DocumentExtractor._docx_blocks(docx.Document(str(converted)))
+        if suffix == ".md":
+            try:
+                import markdown
+            except ImportError:
+                raise RuntimeError("markdown not installed. Run: pip install markdown")
+            return html_text_blocks(markdown.markdown(decode_text(filepath.read_bytes())[0], extensions=["extra"]))
+        return html_text_blocks(filepath.read_bytes())  # bytes, so the page's own charset is used
 
     @staticmethod
     def _extract_docx(filepath: Path) -> str:
@@ -1546,7 +1624,8 @@ class DocumentExtractor:
         to_page: int | None = None,
     ) -> list[tuple[str, str]]:
         suffix = filepath.suffix.lower()
-        if (from_page is not None or to_page is not None) and suffix != ".pdf":
+        has_range = from_page is not None or to_page is not None
+        if suffix in DocumentExtractor.SLIDES or (has_range and suffix != ".pdf"):
             return DocumentExtractor._extract_rendered_pdf(filepath, from_page, to_page, chapters=True, min_level=min_level)
         if suffix == ".docx":
             return DocumentExtractor._extract_docx_chapters(filepath, min_level)
@@ -1556,8 +1635,14 @@ class DocumentExtractor:
             return DocumentExtractor._extract_pdf_chapters(filepath, min_level, from_page=from_page, to_page=to_page)
         if suffix == ".epub":
             return DocumentExtractor._extract_epub_chapters(filepath, min_level)
-        if suffix == ".mobi":
+        if suffix in DocumentExtractor.KINDLE:
             return DocumentExtractor._extract_mobi_chapters(filepath, min_level)
+        if suffix in DocumentExtractor.VIA_DOCX | DocumentExtractor.VIA_HTML:
+            blocks = DocumentExtractor._converted_blocks(filepath)
+            chapters = chapters_from_blocks(blocks, DocumentExtractor._heading_level_for_setting(min_level))
+            return chapters or [("", "\n\n".join(text for _level, text in blocks))]
+        if suffix == ".txt":
+            return DocumentExtractor._chapters_by_pattern(DocumentExtractor.extract_text(filepath))
         return [(("", DocumentExtractor.extract_text(filepath, from_page=from_page, to_page=to_page)))]
 
     @staticmethod
@@ -1687,7 +1772,13 @@ class DocumentExtractor:
         from_page: int | None = None,
         to_page: int | None = None,
     ) -> list[tuple[str, str]]:
-        full_text = DocumentExtractor._extract_pdf(filepath, from_page=from_page, to_page=to_page)
+        return DocumentExtractor._chapters_by_pattern(
+            DocumentExtractor._extract_pdf(filepath, from_page=from_page, to_page=to_page)
+        )
+
+    @staticmethod
+    def _chapters_by_pattern(full_text: str) -> list[tuple[str, str]]:
+        """Split text that has no marked headings at lines such as "Chapter 1"."""
         if not full_text.strip():
             return [("", "")]
 
@@ -4085,19 +4176,8 @@ class DocumentToAudioWizard:
         self._total_chunks = 0
 
     def _add_documents(self) -> None:
-        formats = " ".join(f"*{ext}" for ext in DocumentExtractor.SUPPORTED)
         paths = ask_open_files_top(
-            self.window,
-            title="Select documents",
-            filetypes=[
-                ("All supported documents", formats),
-                ("DOCX files", "*.docx"),
-                ("ODT files", "*.odt"),
-                ("PDF files", "*.pdf"),
-                ("EPUB files", "*.epub"),
-                ("MOBI files", "*.mobi"),
-                ("All files", "*.*"),
-            ],
+            self.window, title="Select documents", filetypes=DocumentExtractor.file_types()
         )
         rejected: list[str] = []
         for path_str in paths:
@@ -4258,7 +4338,8 @@ class DocumentToAudioWizard:
 
     def _run_processing(self, run: DocumentConversionRun) -> None:
         try:
-            self._do_extraction(run)
+            with proc.stoppable(self.stop_event):
+                self._do_extraction(run)
             if not self.stop_event.is_set():
                 self._do_preparation(run)
             if self.stop_event.is_set():
@@ -4285,7 +4366,6 @@ class DocumentToAudioWizard:
             run = DocumentConversionRun(tuple(self.documents), Path(self.output_folder.get()), from_page, to_page, self.merge_files.get(), self.split_chapters.get(), self.chapter_level.get(), self.output_format.get(), self.quality_preset.get(), self.wizard_piper_voice_label.get(), self.wizard_language.get(), self.wizard_engine.get(), self.wizard_speaker_name.get(), self.wizard_pocket_voice.get(), self.wizard_speaker_wav.get(), round(self.wizard_speed.get(), 1), self.repeat_sentences.get())
         docs = list(run.documents)
         total = len(docs)
-        chapter_formats = {".docx", ".odt", ".pdf", ".epub"}
         from_page, to_page = run.from_page, run.to_page
         for i, doc_path in enumerate(docs):
             if self.stop_event.is_set():
@@ -4305,7 +4385,7 @@ class DocumentToAudioWizard:
                 ),
             )
             try:
-                if run.split_chapters and doc_path.suffix.lower() in chapter_formats:
+                if run.split_chapters:
                     raw_chapters = DocumentExtractor.extract_chapters(
                         doc_path, run.chapter_level,
                         from_page=from_page, to_page=to_page,
@@ -4359,6 +4439,8 @@ class DocumentToAudioWizard:
                             p, f"Extracted ({wc:,} words)"
                         ),
                     )
+            except InterruptedError:  # Stop was pressed while a converter was running
+                return
             except Exception as exc:  # one unreadable document must not end the batch
                 self._record_failure(doc_path, str(exc))
 
@@ -5543,6 +5625,7 @@ class App:
         self.service = SynthesisCoordinator(self.enqueue_log)
         self.worker: threading.Thread | None = None
         self.preview_worker: threading.Thread | None = None
+        self.document_import_worker: threading.Thread | None = None
         self.preview_stop_event = threading.Event()
         self.preview_job_id = 0
         self.practice_session: LanguagePracticeSession | None = None
@@ -5727,7 +5810,7 @@ class App:
         """(event, shown keys, description, action) — one list for bindings, menus and help."""
         return [
             ("<Control-n>", "Ctrl+N", "New text", self.new_document),
-            ("<Control-o>", "Ctrl+O", "Open text file", self.load_text_file),
+            ("<Control-o>", "Ctrl+O", "Open text or document", self.load_text_file),
             ("<Control-s>", "Ctrl+S", "Save audio as", self.save_audio_as),
             ("<Control-comma>", "Ctrl+,", "Settings", self.open_settings),
             ("<Control-l>", "Ctrl+L", "Show or hide the log", self._toggle_log),
@@ -5793,7 +5876,7 @@ class App:
         file_menu = Menu(bar, tearoff=0)
         file_menu.add_command(label="New", accelerator=self._accelerator("New text"), command=self.new_document)
         file_menu.add_command(
-            label="Open text…", accelerator=self._accelerator("Open text file"), command=self.load_text_file
+            label="Open text…", accelerator=self._accelerator("Open text or document"), command=self.load_text_file
         )
         file_menu.add_command(
             label="Save audio as…", accelerator=self._accelerator("Save audio as"), command=self.save_audio_as
@@ -5876,7 +5959,7 @@ class App:
         for button, tip in (
             (self.generate_button, "Create an audio file (F5)"),
             (self.read_button, "Read the text aloud from the cursor (F6)"),
-            (self.load_button, "Open a text file (Ctrl+O)"),
+            (self.load_button, "Open a text file or document (Ctrl+O)"),
         ):
             button.pack(side="left", padx=(0, 8))
             add_tooltip(button, tip)
@@ -6962,30 +7045,34 @@ class App:
         self.open_path_in_system(target)
 
     def load_text_file(self) -> None:
+        if getattr(self, "document_import_worker", None) is not None:
+            self.enqueue_log("A document is still being read. You can open another one when it is done.")
+            return
+        was_dirty = self._text_dirty
         if not self._check_dirty_and_confirm():
             return
+        self._text_dirty = was_dirty  # still unsaved until a file really replaces it
         path = ask_open_file_top(
             self.root,
-            title="Open text file",
-            filetypes=[("Text files", "*.txt *.md"), ("All files", "*.*")],
+            title="Open text or document",
+            filetypes=DocumentExtractor.file_types(),
         )
         if not path:
             return
-        content = None
-        for encoding in ("utf-8", "cp1252", "latin-1"):
-            try:
-                content = Path(path).read_text(encoding=encoding)
-                if encoding != "utf-8":
-                    self.enqueue_log(f"Loaded text from {path} (decoded as {encoding.upper()})")
-                break
-            except UnicodeDecodeError:
-                continue
-            except OSError as exc:
-                show_error(self.root, "File not opened", f"This file could not be read: {exc}")
-                return
-        if content is None:
-            show_error(self.root, "Decode failed", f"Could not decode {path}. Tried: UTF-8, CP1252, Latin-1")
+        source = Path(path)
+        suffix = source.suffix.lower()
+        if suffix in DocumentExtractor.SUPPORTED and suffix not in {".txt", ".md"}:
+            self._import_document(source)
             return
+        try:
+            content, encoding = decode_text(source.read_bytes())
+        except (OSError, ValueError) as exc:
+            show_error(self.root, "File not opened", f"This file could not be read: {exc}")
+            return
+        note = "" if encoding == "utf-8" else f" (decoded as {encoding.upper()})"
+        self._show_loaded_text(content, f"{source}{note}")
+
+    def _show_loaded_text(self, content: str, source: str) -> None:
         self.text.delete("1.0", END)
         self.text.insert("1.0", content)
         self.clear_language_practice()
@@ -6993,7 +7080,37 @@ class App:
         self.clear_read_aloud_highlight()
         self._mark_text_clean()
         if content:
-            self.enqueue_log(f"Loaded text from {path}")
+            self.enqueue_log(f"Loaded text from {source}")
+
+    def _import_document(self, source: Path) -> None:
+        """Read a document in the background; the current text stays until that succeeds."""
+        self.load_button.configure(state="disabled")
+        self.enqueue_log(f"Reading {source.name}…")
+        text_before = self.get_text_content()
+
+        def finish(content: str, error: str) -> None:
+            self.document_import_worker = None
+            self.load_button.configure(state="normal")
+            if error:
+                self.enqueue_log(f"{source.name} was not opened.")
+                show_error(self.root, "File not opened", f"{source.name} could not be read: {error}")
+            elif self.get_text_content() != text_before and not self._check_dirty_and_confirm():
+                self.enqueue_log(f"{source.name} was not opened; your text was kept.")
+            else:
+                self._show_loaded_text(content, str(source))
+
+        def work() -> None:
+            content = error = ""
+            try:
+                content = DocumentExtractor.extract_text(source).strip()
+                if not content:
+                    error = "No readable text was found. Scanned pages need text recognition (OCR) first."
+            except Exception as exc:  # parsers raise their own types; report, never hang
+                error = str(exc) or type(exc).__name__
+            self.root.after(0, lambda: finish(content, error))
+
+        self.document_import_worker = threading.Thread(target=work, daemon=True)
+        self.document_import_worker.start()
 
     def collect_request(self, require_output: bool = True) -> SynthesisRequest | None:
         text = self.get_text_content()
