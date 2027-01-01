@@ -53,10 +53,9 @@ Linux or macOS, run `./setup.sh --with-dubbing`; on Windows, run `.\setup.ps1 -W
 icons or accented letters appear as boxes, your Python was built without Xft font
 support; [KNOWN_ISSUES.md](KNOWN_ISSUES.md) explains the fix.
 
-**Optional: LibreOffice and Calibre.** [LibreOffice](https://www.libreoffice.org) reads DOC,
-RTF, PPTX, PPT, and ODP files, and lets you choose a page range in text documents. [Calibre](https://calibre-ebook.com)
-does the same for page ranges in EPUB, MOBI, and AZW3 books. Every other format works without them.
-Copy-protected (DRM) books cannot be read, and scanned pages need text recognition (OCR) first.
+**Optional helpers.** [LibreOffice](https://www.libreoffice.org) opens DOC, RTF, and
+presentation files. [Calibre](https://calibre-ebook.com) is needed only to choose a page range
+in an e-book. [Documents](#documents) lists which format needs what.
 
 ## Start
 
@@ -70,7 +69,7 @@ Copy-protected (DRM) books cannot be read, and scanned pages need text recogniti
 
 ## Everyday use
 
-1. Type or paste text, or open a text file or document (the same formats as above).
+1. Type or paste text, or open a text file or [document](#documents).
 2. Choose a language in the options panel. Engine and voice adapt to it.
 3. Press the speaker button beside the voice to hear a sample.
 4. Choose **Read aloud** to listen, or **Generate audio** to save a file.
@@ -115,9 +114,28 @@ before its first download.
 
 ### Documents
 
-**Tools > Convert documents to audio…** Each document is handled on its own, so one that
+**Tools > Convert documents to audio…** turns one or many documents into audio files.
+
+![The Documents to audio window with five files of different formats ready to convert](assets/images/Documents-to-audio-screenshot.png)
+
+| Kind | Formats | Needs |
+|---|---|---|
+| Text documents | PDF, DOCX, ODT, TXT, Markdown, HTML | Nothing extra |
+| Older and exchange formats | DOC, RTF | LibreOffice |
+| Presentations | PPTX, PPT, ODP | LibreOffice |
+| E-books | EPUB, MOBI, AZW3 | Nothing extra |
+
+To hear or edit a single document first, open it in the main window with **Open text**
+(Ctrl+O). Your current text stays until the document has been read. Markdown opens there
+exactly as written; the converter leaves its symbols out.
+
+You can convert a range of pages from any format. For anything other than PDF, this uses
+LibreOffice, or Calibre for e-books.
+
+Each document is handled on its own, so one that
 cannot be read does not stop the others, and the summary names any that need attention.
-Scanned PDFs hold pictures rather than text and need OCR first.
+Scanned PDFs hold pictures rather than text and need OCR first. Copy-protected (DRM) books
+and spreadsheets are not supported.
 
 ### Dubbing
 
@@ -133,6 +151,7 @@ and export them as text, Anki CSV, or JSON.
 
 ## If something goes wrong
 
+- **A DOC, RTF, or presentation does not open.** Install LibreOffice, then try again.
 - **The first XTTS run seems stuck.** It is downloading and loading a large model. The log shows progress.
 - **Piper does not start.** Run setup again; it restores missing packages and voices.
 - **No sound.** Check the system audio output, then the log for a `pygame` message.
